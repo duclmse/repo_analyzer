@@ -1,0 +1,12 @@
+[package]
+name    = "frontend-common"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+ra-core   = { workspace = true }
+memmap2   = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

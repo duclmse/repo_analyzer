@@ -57,16 +57,16 @@ cargo fmt --all
 
 | What you're looking for       | Where to look                            |
 |-------------------------------|------------------------------------------|
-| IR struct definitions         | `ir/src/`                                |
-| Java extraction logic         | `frontend-java/src/`                     |
-| Tree-sitter query files       | `queries/java/*.scm`                     |
-| SQLite schema                 | `storage/src/schema.rs`                  |
-| Writer thread                 | `storage/src/writer.rs`                  |
-| CLI subcommands               | `cli/src/commands/`                      |
-| Test fixtures                 | `tests/fixtures/java/`                   |
-| Integration tests             | `tests/integration/`                     |
-| Benchmarks                    | `tests/benchmarks/`                      |
-| Phase specs                   | `docs/phases/phase-N-*.md`               |
+| IR struct definitions         | `crate/ir/src/`                          |
+| Java extraction logic         | `crate/frontend-java/src/`              |
+| Tree-sitter query files       | `crate/queries/java/*.scm`              |
+| SQLite schema                 | `crate/storage/src/schema.rs`           |
+| Writer thread                 | `crate/storage/src/writer.rs`           |
+| CLI subcommands               | `crate/cli/src/commands/`               |
+| Test fixtures                 | `crate/tests/fixtures/java/`            |
+| Integration tests             | `crate/tests/integration/`              |
+| Benchmarks                    | `crate/tests/benchmarks/`               |
+| Phase specs                   | `docs/phases/phase-N-*.md`              |
 
 ## Key Architectural Invariants
 

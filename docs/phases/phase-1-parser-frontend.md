@@ -27,7 +27,7 @@ via CLI.
 
 - Create `Cargo.toml` workspace with all crate members listed
 - Add `rust-toolchain.toml` pinning stable channel
-- Set up `tests/`, `tests/fixtures/java/`, `queries/java/` directories
+- Set up `crate/tests/`, `crate/tests/fixtures/java/`, `crate/queries/java/` directories
 
 ### 2. `core` Crate
 
@@ -93,9 +93,9 @@ impl QueryRegistry {
 }
 ```
 
-Embed query files at compile time via `include_str!` from `queries/java/*.scm`.
+Embed query files at compile time via `include_str!` from `crate/queries/java/*.scm`.
 
-### 5. `queries/java/` — Tree-sitter Query Files
+### 5. `crate/queries/java/` — Tree-sitter Query Files
 
 Write `.scm` files as defined in [query-engine.md](../query-engine.md):
 
@@ -182,7 +182,7 @@ Violations (complexity > 15): 47 methods
 
 ### Fixtures
 
-Create `tests/fixtures/java/` with:
+Create `crate/tests/fixtures/java/` with:
 
 | File                    | Purpose                                   |
 | ----------------------- | ----------------------------------------- |
@@ -242,3 +242,74 @@ locking during hot parse loop.
 capture iteration. When entering a method body, push 0. Increment on each
 structural keyword capture. Track `&&`/`||` separately. This avoids recursive
 traversal.
+
+---
+
+## Implementation Notes
+
+> Recorded during Phase 1 implementation. Deviations from spec and
+> discovered constraints are captured here for future phases.
+
+### Node name correction: `conditional_expression` → `ternary_expression`
+
+tree-sitter-java 0.21 names the ternary operator `ternary_expression`, not
+`conditional_expression`. The complexity query was updated accordingly. Verified
+by `test_query_compiles`.
+
+### `find_child_by_kind` must avoid cursor + `.find()` pattern
+
+The idiomatic `node.children(&mut cursor).find(...)` pattern fails to compile
+when the function returns a `Node<'a>`: the borrow checker cannot verify that
+the returned node outlives the local cursor. Fixed by iterating with
+`node.child(i)` (index-based, cursor-free). `Node<'tree>` is `Copy` so passing
+by value costs nothing.
+
+### `unsafe_code` workspace lint: `"forbid"` → `"deny"`
+
+`frontend-common` needs one `unsafe` block for `memmap2::MmapOptions::map()`.
+With `"forbid"` at workspace level, crate-level `#![allow(unsafe_code)]` is
+silently rejected. Changed workspace lint to `"deny"` so the `#![allow]` in
+`frontend-common/src/lib.rs` takes effect. All other crates remain `deny`
+through workspace inheritance.
+
+### Inner-class method filtering via direct-parent check
+
+When `methods.scm` is run scoped to a class body, it still matches methods
+inside nested inner classes (they are descendants of the body node). Fix: after
+extracting a method match, check `decl.parent().id() == body.id()`. Methods
+whose direct parent is not the immediate class body are skipped.
+
+### `&&` / `||` not counted in Phase 1
+
+Counting logical operators requires detecting them as `binary_expression` nodes
+with specific operator children — more query complexity than warranted at this
+stage. Phase 1 complexity counts are therefore slightly lower than the
+McCabe/SonarQube definitions. Noted in the `compute_complexity` doc comment.
+
+### `QueryRegistry` not extracted to `frontend-common`
+
+The spec listed a `QueryRegistry` in `frontend-common`. During implementation
+it was cleaner to embed all five queries directly in `JavaQuerySet` inside
+`frontend-java` (using `include_str!` at compile time). `frontend-common`
+remains a thin mmap utility crate. A multi-language registry can be introduced
+in Phase 5 (Kotlin/Scala) if needed.
+
+### CLI uses `walkdir` instead of `ignore::WalkBuilder`
+
+`ignore` (used by ripgrep) adds `.gitignore` support but pulls in a heavier
+dependency tree. Phase 1 uses `walkdir` for simplicity. `.gitignore` awareness
+can be layered in Phase 2 when the scan command gains config file support.
+
+### `FileId::default()` placeholder throughout Phase 1
+
+All `ClassIR.file` and `FileIR.id` fields are set to `FileId::default()` (0).
+Real IDs are assigned by the storage layer (Phase 2) when files are inserted
+into SQLite. This is intentional and documented via comments at every call site.
+
+### Per-worker interner, no merge needed for Phase 1 scan
+
+The `scan` CLI command builds a fresh `Interner` per rayon worker, resolves
+symbol names to `&str` before building the display `MethodRow`, and discards
+the interner. No global merge step is required because Phase 1 only displays
+results; it does not persist IR. A global interner merge strategy will be
+required in Phase 2 when writing to SQLite.

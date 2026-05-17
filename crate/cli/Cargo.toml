@@ -1,0 +1,24 @@
+[package]
+name    = "cli"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "repo-analyzer"
+path = "src/main.rs"
+
+[dependencies]
+ra-core         = { workspace = true }
+ra-ir           = { workspace = true }
+frontend-common = { workspace = true }
+frontend-java   = { path = "../frontend-java" }
+tree-sitter-java = "0.21"
+rayon           = { workspace = true }
+thiserror       = { workspace = true }
+clap            = { version = "4", features = ["derive"] }
+walkdir         = "2"
+tracing         = { workspace = true }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[lints]
+workspace = true

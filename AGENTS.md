@@ -160,7 +160,7 @@ Use these terms exactly. Do not invent synonyms.
 
 ## Tree-sitter Query Rules
 
-- All queries live as `.scm` files in `queries/java/`.
+- All queries live as `.scm` files in `crate/queries/java/`.
 - All queries are compiled **once at startup** in `frontend-common::QueryRegistry::load()`.
 - Never call `tree_sitter::Query::new(...)` inside a hot parsing loop.
 - Use targeted queries. Do not walk the full CST recursively unless unavoidable.

@@ -1,0 +1,19 @@
+[package]
+name    = "frontend-java"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+ra-core          = { workspace = true }
+ra-ir            = { workspace = true }
+frontend-common  = { workspace = true }
+tree-sitter      = { workspace = true }
+tree-sitter-java = "0.21"
+thiserror        = { workspace = true }
+smallvec         = { workspace = true }
+
+[dev-dependencies]
+# nothing extra — tests use std::fs + fixtures from workspace root
+
+[lints]
+workspace = true

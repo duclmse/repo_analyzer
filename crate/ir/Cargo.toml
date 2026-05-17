@@ -1,0 +1,12 @@
+[package]
+name    = "ra-ir"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+ra-core  = { workspace = true }
+serde    = { workspace = true }
+smallvec = { workspace = true }
+
+[lints]
+workspace = true

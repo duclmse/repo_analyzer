@@ -1,0 +1,28 @@
+[workspace]
+members = [
+    "crate/core",
+    "crate/ir",
+    "crate/frontend-common",
+    "crate/frontend-java",
+    "crate/cli",
+]
+resolver = "2"
+
+[workspace.dependencies]
+ra-core          = { path = "crate/core" }
+ra-ir            = { path = "crate/ir" }
+frontend-common  = { path = "crate/frontend-common" }
+serde            = { version = "1", features = ["derive"] }
+thiserror        = "2"
+smallvec         = { version = "1", features = ["serde"] }
+tree-sitter      = "0.22"
+memmap2          = "0.9"
+rayon            = "1"
+tracing          = "0.1"
+
+[workspace.lints.rust]
+# "deny" (not "forbid") so frontend-common can use #![allow(unsafe_code)] for mmap.
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
