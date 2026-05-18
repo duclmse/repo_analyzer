@@ -4,21 +4,27 @@ members = [
     "crate/ir",
     "crate/frontend-common",
     "crate/frontend-java",
+    "crate/storage",
     "crate/cli",
 ]
 resolver = "2"
 
 [workspace.dependencies]
-ra-core          = { path = "crate/core" }
-ra-ir            = { path = "crate/ir" }
-frontend-common  = { path = "crate/frontend-common" }
-serde            = { version = "1", features = ["derive"] }
-thiserror        = "2"
-smallvec         = { version = "1", features = ["serde"] }
-tree-sitter      = "0.22"
-memmap2          = "0.9"
-rayon            = "1"
-tracing          = "0.1"
+ra-core              = { path = "crate/core" }
+ra-ir                = { path = "crate/ir" }
+frontend-common      = { path = "crate/frontend-common" }
+storage              = { path = "crate/storage" }
+serde                = { version = "1", features = ["derive"] }
+thiserror            = "2"
+smallvec             = { version = "1", features = ["serde"] }
+tree-sitter          = "0.22"
+memmap2              = "0.9"
+rayon                = "1"
+tracing              = "0.1"
+rusqlite             = { version = "0.31", features = ["bundled"] }
+crossbeam-channel    = "0.5"
+blake3               = "1"
+ignore               = "0.4"
 
 [workspace.lints.rust]
 # "deny" (not "forbid") so frontend-common can use #![allow(unsafe_code)] for mmap.

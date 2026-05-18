@@ -1,4 +1,5 @@
 mod commands;
+mod fingerprint;
 
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
@@ -12,15 +13,30 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Scan a directory and print per-method metrics
+    /// Build or update the persistent index for a repository
+    Index {
+        /// Repository root to index
+        #[arg(default_value = ".")]
+        path: PathBuf,
+
+        /// Path to the index database (default: <repo>/.repo-analyzer/index.db)
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
+
+    /// Print per-method metrics (uses index if present)
     Scan {
         /// Root directory to scan
         #[arg(default_value = ".")]
         path: PathBuf,
 
-        /// Show only methods above this cyclomatic complexity threshold
+        /// Show only methods at or above this cyclomatic complexity
         #[arg(long, default_value_t = 0)]
         min_complexity: u32,
+
+        /// Force re-parse even when an index exists
+        #[arg(long)]
+        fresh: bool,
     },
 }
 
@@ -33,9 +49,18 @@ fn main() {
         .init();
 
     let cli = Cli::parse();
-    let result = match cli.command {
-        Command::Scan { path, min_complexity } => {
-            commands::scan::run(&path, min_complexity)
+    let result: Result<(), Box<dyn std::error::Error>> = match cli.command {
+        Command::Index { path, db } => {
+            let db_path = db.unwrap_or_else(|| {
+                path.join(".repo-analyzer").join("index.db")
+            });
+            commands::index::run(&path, &db_path)
+                .map(|_| ())
+                .map_err(Into::into)
+        }
+        Command::Scan { path, min_complexity, fresh } => {
+            commands::scan::run(&path, min_complexity, fresh)
+                .map_err(Into::into)
         }
     };
 

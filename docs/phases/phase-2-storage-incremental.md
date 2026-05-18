@@ -271,3 +271,69 @@ is a single `DELETE FROM files WHERE path = ?`. No manual cleanup.
 **mtime fast-path**: skip BLAKE3 on the hot path (unchanged files). BLAKE3 only
 runs when mtime or size differs. On a warm rescan of 4K files with 1 change,
 this means 1 hash computed instead of 4823.
+
+---
+
+## Implementation Notes
+
+> Recorded during Phase 2 implementation.
+
+### `apply_batch` signature deviates from spec — takes `Interner`
+
+The spec shows `apply_batch(repo: &mut Repository, batch: Vec<FileIR>)`.
+`FileIR` contains `SymbolId` fields (never raw `String` per IR rule 1), so the
+storage layer cannot resolve names without an interner. Solution:
+`WriterEvent::Batch` carries a `Vec<FileIR>` **and** the local `Interner` that
+was used during extraction. The writer thread resolves symbols to strings when
+inserting rows. The interner is moved into the event, so there is no shared
+mutable state.
+
+### Fingerprints loaded upfront into a `HashMap` — no DB reads in workers
+
+The spec states "No DB reads in rayon worker threads." Before the parallel walk,
+the main thread calls `load_all_fingerprints()` which reads all
+`(path, hash, size, modified)` rows in one query. Workers look up from the
+resulting `Arc<HashMap<String, FileFingerprint>>`. The DB connection is then
+moved to the writer thread and is never touched by rayon workers.
+
+### `tx.send(WriterEvent::Shutdown)` replaced by `drop(tx_arc)`
+
+In `index.rs`, the channel sender is wrapped in `Arc` to share across rayon
+workers. After the parallel section, the `Arc` is dropped explicitly
+(`drop(tx_arc)`). When all clones drop, the channel closes and the writer thread
+exits its `for event in rx` loop without needing an explicit `Shutdown` message.
+This avoids a race where `Shutdown` could arrive before the last `Batch`.
+
+### `rusqlite` bundled feature chosen
+
+`rusqlite = { version = "0.31", features = ["bundled"] }` compiles SQLite from
+source. This removes the system-SQLite dependency (important on Windows where
+system SQLite is absent) at the cost of ~5s extra on the first build. The
+`libsqlite3-sys` crate handles the C compilation.
+
+### `smallvec` needed as a dev-dependency for storage tests
+
+The storage tests construct `MethodIR` which has a `SmallVec<[TypeId; 4]>`
+parameters field. `ra-ir` re-exports nothing from `smallvec`, so the test had to
+add `smallvec` as a dev-dependency to the `storage` crate.
+
+### `ignore` crate used for index walk; `walkdir` retained for scan
+
+The index command uses `ignore::WalkBuilder` (respects `.gitignore`) while the
+scan command keeps `walkdir` for its simple, zero-config walk. These are not
+interchangeable: `scan` is designed for quick ad-hoc inspection and `.gitignore`
+exclusions are less important there.
+
+### `PRAGMA foreign_keys = ON` required explicitly
+
+SQLite disables foreign key enforcement by default. Without this PRAGMA, cascade
+deletes would silently fail. The PRAGMA must be re-issued on every new
+connection — it is not persisted in the database file.
+
+### File upsert uses DELETE + INSERT, not `ON CONFLICT DO UPDATE`
+
+The `ON CONFLICT(path) DO UPDATE SET ...` upsert would preserve the rowid but
+would NOT trigger cascade deletes on child tables (classes, methods). Instead,
+`apply_batch` does `DELETE FROM files WHERE path = ?` (which cascades) followed
+by a fresh `INSERT`. This guarantees stale classes/methods are always cleaned up
+before re-insertion.
