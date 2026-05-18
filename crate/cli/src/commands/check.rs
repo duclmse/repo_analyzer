@@ -8,8 +8,13 @@ use storage::{all_file_ids_and_paths, clear_all_diagnostics, open, store_diagnos
 pub enum CheckError {
     #[error("repo path does not exist: {0}")]
     RootNotFound(PathBuf),
+
+    #[error("no index found at {0} — run `repo-analyzer index` first")]
+    NoIndex(PathBuf),
+
     #[error("rules error: {0}")]
     Rules(#[from] rules::RulesError),
+
     #[error("storage error: {0}")]
     Storage(#[from] StorageError),
 }
@@ -22,6 +27,10 @@ pub fn run(
 ) -> Result<bool, CheckError> {
     if !repo_path.exists() {
         return Err(CheckError::RootNotFound(repo_path.to_owned()));
+    }
+
+    if !db_path.exists() {
+        return Err(CheckError::NoIndex(db_path.to_owned()));
     }
 
     // Use default rules dir if not specified.

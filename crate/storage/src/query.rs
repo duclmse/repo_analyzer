@@ -411,7 +411,7 @@ pub fn query_forbidden_imports(
         "SELECT i.file_id, f.path, i.import_name
          FROM imports i
          JOIN files f ON f.id = i.file_id
-         WHERE i.import_name LIKE ?1",
+         WHERE i.import_name LIKE ?1 ESCAPE '\\'",
     )?;
     let rows = stmt.query_map([pattern], |r| {
         Ok(ForbiddenImportRow {
@@ -448,7 +448,7 @@ pub fn query_layer_violations(
          JOIN files    dep ON fd.depends_on  = dep.id
          JOIN classes  dc  ON dc.file_id    = dep.id
          JOIN packages dp  ON dp.id         = dc.package_id
-         WHERE p.name LIKE ?1 AND dp.name LIKE ?2",
+         WHERE p.name LIKE ?1 ESCAPE '\\' AND dp.name LIKE ?2 ESCAPE '\\'",
     )?;
     let rows = stmt.query_map(rusqlite::params![from_pat, to_pat], |r| {
         Ok(LayerViolationRow {
@@ -500,6 +500,12 @@ pub struct DiagnosticWithPath {
 /// Delete every diagnostic row (called before a fresh check run).
 pub fn clear_all_diagnostics(repo: &Repository) -> Result<(), StorageError> {
     repo.conn.execute("DELETE FROM diagnostics", [])?;
+    Ok(())
+}
+
+/// Delete diagnostics for a single file (used for incremental re-checks by the LSP).
+pub fn clear_file_diagnostics(repo: &Repository, file_id: i64) -> Result<(), StorageError> {
+    repo.conn.execute("DELETE FROM diagnostics WHERE file_id = ?1", [file_id])?;
     Ok(())
 }
 

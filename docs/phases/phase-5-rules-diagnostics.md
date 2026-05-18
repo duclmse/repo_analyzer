@@ -410,3 +410,29 @@ with an infrastructure error exit.
 author has archived it). It still compiles cleanly and is the de facto standard
 for YAML in Rust. If migration to `serde_yml` or another crate is needed, the
 deserialization is isolated in `rules::load_rules` and the change is one-file.
+
+**`glob_to_sql_like` must escape `%` and `_` before converting `*`**: SQL LIKE
+treats `%` and `_` as wildcards. A Java import like `a._b.C` would silently
+match any single character at `_` if the raw string were passed directly. The
+converter escapes pre-existing `%` → `\%` and `_` → `\_` first, then converts
+`*` → `%`. All LIKE queries that use this output must include `ESCAPE '\\'` in
+their SQL clause.
+
+**`eval_pattern_rules` re-parses N×M times (bottleneck)**: With N active
+`ast_pattern` rules and M indexed files, `PatternQuery::eval` re-parses source
+bytes once per (file, rule) pair — N×M total parses. For large codebases with
+many pattern rules this is the dominant cost. A future improvement would parse
+each file once and run all queries against the same `Tree` (requires adding a
+batch-eval API to `PatternQuery` or exposing the parsed tree, which would break
+the tree-sitter boundary invariant without a redesign).
+
+**`check` requires an existing index**: The command now returns
+`CheckError::NoIndex` if the DB file does not exist, instead of silently
+creating an empty database and reporting zero violations. This prevents
+false-clean results when the user has not run `index` first.
+
+**`clear_file_diagnostics` added for LSP incremental re-checks**: The spec
+mentioned `clear_file_diagnostics` as a future API for Phase 6. It is
+implemented in `storage` (but not called by the CLI `check` command, which uses
+`clear_all_diagnostics`). LSP handlers can call it to replace diagnostics for a
+single freshly-analysed file without disturbing results for other files.

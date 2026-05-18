@@ -485,8 +485,12 @@ fn validate_operator(op: &str) -> Result<&'static str, RulesError> {
 }
 
 /// Convert a glob pattern (`*` wildcard, `.` literal) to SQL LIKE (`%` wildcard).
+/// Escapes pre-existing `%` and `_` characters using backslash so they are treated
+/// as literals. Callers must pair this with `ESCAPE '\'` in their SQL.
 fn glob_to_sql_like(pat: &str) -> String {
-    pat.replace('*', "%")
+    pat.replace('%', r"\%")
+       .replace('_', r"\_")
+       .replace('*', "%")
 }
 
 fn severity_to_sarif_level(sev: &str) -> String {
@@ -667,6 +671,42 @@ mod tests {
         assert!(diags[0].message.contains("Foo"),           "class substituted");
         assert!(diags[0].message.contains("complexMethod"), "method substituted");
         assert!(diags[0].message.contains("20"),            "value substituted");
+    }
+
+    #[test]
+    fn test_layer_violation_fires() {
+        let dir  = tempfile::tempdir().expect("tmpdir");
+        let path = dir.path().join("index.db");
+        let repo = storage::open(&path).expect("open");
+        repo.conn.execute_batch(
+            "INSERT INTO files (path, hash, size, modified)
+             VALUES ('controller/UserController.java', X'00', 100, 1000);
+             INSERT INTO files (path, hash, size, modified)
+             VALUES ('repository/UserRepository.java', X'00', 100, 1000);
+             INSERT INTO packages (name) VALUES ('com.example.controller');
+             INSERT INTO packages (name) VALUES ('com.example.repository');
+             INSERT INTO classes (file_id, package_id, class_name, kind, start_line, end_line)
+             VALUES (1, 1, 'UserController', 'class', 1, 20);
+             INSERT INTO classes (file_id, package_id, class_name, kind, start_line, end_line)
+             VALUES (2, 2, 'UserRepository', 'class', 1, 10);
+             INSERT INTO file_deps (file_id, depends_on, dep_kind)
+             VALUES (1, 2, 'import');",
+        )
+        .expect("seed");
+
+        let rules = vec![SemanticRule {
+            id:       "layer-violation".into(),
+            sem_kind: SemanticKind::LayerViolation {
+                from_pkg: "com.example.controller%".into(),
+                to_pkg:   "com.example.repository%".into(),
+            },
+            severity: "error".into(),
+            message:  "Controller must not import Repository".into(),
+        }];
+
+        let diags = eval_semantic_rules(&rules, &repo).expect("eval");
+        assert_eq!(diags.len(), 1, "expected one layer-violation diagnostic");
+        assert_eq!(diags[0].rule_id, "layer-violation");
     }
 
     #[test]

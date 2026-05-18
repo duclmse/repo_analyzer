@@ -5,11 +5,12 @@ mod writer;
 
 pub use query::{
     all_file_ids_and_paths, all_file_paths, class_refs_for, clear_all_diagnostics,
-    dependents_of, direct_subclasses, high_complexity_methods, implementors, imports_for_file,
-    invalidate_file_with_deps, load_all_diagnostics, load_all_fingerprints, lookup_fingerprint,
-    query_all_symbols, query_forbidden_imports, query_layer_violations, query_methods_by_metric,
-    store_diagnostics, ClassRow, DiagnosticRow, DiagnosticWithPath, ForbiddenImportRow,
-    LayerViolationRow, MethodMetricRow, MethodRow, SymbolSearchRow,
+    clear_file_diagnostics, dependents_of, direct_subclasses, high_complexity_methods,
+    implementors, imports_for_file, invalidate_file_with_deps, load_all_diagnostics,
+    load_all_fingerprints, lookup_fingerprint, query_all_symbols, query_forbidden_imports,
+    query_layer_violations, query_methods_by_metric, store_diagnostics, ClassRow, DiagnosticRow,
+    DiagnosticWithPath, ForbiddenImportRow, LayerViolationRow, MethodMetricRow, MethodRow,
+    SymbolSearchRow,
 };
 pub use repository::{open, Repository};
 pub use writer::{writer_loop, WriterEvent};
