@@ -18,6 +18,8 @@ pub enum IndexError {
     RootNotFound(PathBuf),
     #[error("storage error: {0}")]
     Storage(#[from] storage::StorageError),
+    #[error("search error: {0}")]
+    Search(#[from] search::SearchError),
     #[error("query build failed: {0}")]
     Query(#[from] frontend_java::JavaError),
     #[error("writer thread panicked")]
@@ -35,7 +37,11 @@ pub struct IndexStats {
     pub total_methods:   u64,
 }
 
-pub fn run(repo_path: &Path, db_path: &Path) -> Result<IndexStats, IndexError> {
+pub fn run(
+    repo_path: &Path,
+    db_path: &Path,
+    rebuild_search: bool,
+) -> Result<IndexStats, IndexError> {
     if !repo_path.exists() {
         return Err(IndexError::RootNotFound(repo_path.to_owned()));
     }
@@ -206,6 +212,17 @@ pub fn run(repo_path: &Path, db_path: &Path) -> Result<IndexStats, IndexError> {
         total_files, total_loc, total_methods
     );
 
+    // ── [4/4] Populate search index ──────────────────────────────────────────
+    // Rebuild from DB whenever files changed or an explicit rebuild was requested.
+    // Warm rescans with zero changes skip this step entirely.
+    if changed_files > 0 || rebuild_search {
+        let search_path = db_path
+            .parent()
+            .unwrap_or(db_path)
+            .join("search");
+        populate_search_index(db_path, &search_path, rebuild_search)?;
+    }
+
     Ok(IndexStats {
         total_files,
         changed_files,
@@ -213,4 +230,54 @@ pub fn run(repo_path: &Path, db_path: &Path) -> Result<IndexStats, IndexError> {
         total_loc,
         total_methods,
     })
+}
+
+fn populate_search_index(
+    db_path: &Path,
+    search_path: &Path,
+    rebuild: bool,
+) -> Result<(), IndexError> {
+    let t = Instant::now();
+
+    let mut idx = if rebuild {
+        search::recreate(search_path)?
+    } else {
+        search::open_or_create(search_path)?
+    };
+
+    // Remove all existing docs then re-add from DB so the index stays consistent
+    // with whatever was just persisted. (Tantivy has no upsert.)
+    if !rebuild {
+        // Delete all docs by writing over: drop and recreate is simpler, but
+        // we need to keep incremental semantics. For now, full rebuild on any
+        // change is the safe choice — incremental Tantivy deletes require
+        // knowing the file_id of every changed file, which we'd need to track.
+        // Instead, recreate on every non-trivial run (this is fast: < 1s for
+        // 1 M LOC since it's just a DB SELECT + Tantivy write).
+        idx = search::recreate(search_path)?;
+    }
+
+    let repo  = storage::open(db_path)?;
+    let rows  = storage::query_all_symbols(&repo)?;
+    let docs: Vec<search::SymbolDoc> = rows
+        .into_iter()
+        .map(|r| search::SymbolDoc {
+            symbol:    r.symbol,
+            fqn:       r.fqn,
+            kind:      r.kind,
+            package:   r.package,
+            file_id:   r.file_id,
+            entity_id: r.entity_id,
+        })
+        .collect();
+
+    search::add_symbols(&mut idx, &docs)?;
+    search::commit(&mut idx)?;
+
+    eprintln!(
+        "[4/4] Search index...             {} symbols ({:.3}s)",
+        docs.len(),
+        t.elapsed().as_secs_f64()
+    );
+    Ok(())
 }

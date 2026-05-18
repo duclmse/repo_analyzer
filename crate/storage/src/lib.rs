@@ -6,7 +6,7 @@ mod writer;
 pub use query::{
     all_file_paths, class_refs_for, dependents_of, direct_subclasses, high_complexity_methods,
     implementors, imports_for_file, invalidate_file_with_deps, load_all_fingerprints,
-    lookup_fingerprint, ClassRow, MethodRow,
+    lookup_fingerprint, query_all_symbols, ClassRow, MethodRow, SymbolSearchRow,
 };
 pub use repository::{open, Repository};
 pub use writer::{writer_loop, WriterEvent};

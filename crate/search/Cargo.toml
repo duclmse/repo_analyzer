@@ -1,0 +1,15 @@
+[package]
+name    = "search"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+ra-core   = { workspace = true }
+tantivy   = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

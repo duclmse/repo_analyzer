@@ -22,6 +22,10 @@ enum Command {
         /// Path to the index database (default: <repo>/.repo-analyzer/index.db)
         #[arg(long)]
         db: Option<PathBuf>,
+
+        /// Drop and rebuild the Tantivy search index from the DB
+        #[arg(long)]
+        rebuild_search_index: bool,
     },
 
     /// Print per-method metrics (uses index if present)
@@ -37,6 +41,28 @@ enum Command {
         /// Force re-parse even when an index exists
         #[arg(long)]
         fresh: bool,
+    },
+
+    /// Search for symbols by name (fuzzy or prefix)
+    Search {
+        /// Search query
+        query: String,
+
+        /// Repository root (used to locate the default index)
+        #[arg(default_value = ".")]
+        path: PathBuf,
+
+        /// Path to the index database (default: <repo>/.repo-analyzer/index.db)
+        #[arg(long)]
+        db: Option<PathBuf>,
+
+        /// Filter by kind: class, method, interface, enum
+        #[arg(long)]
+        kind: Option<String>,
+
+        /// Maximum number of results
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
     },
 
     /// Show inheritance and call-graph relationships for a class
@@ -72,16 +98,20 @@ fn main() {
 
     let cli = Cli::parse();
     let result: Result<(), Box<dyn std::error::Error>> = match cli.command {
-        Command::Index { path, db } => {
+        Command::Index { path, db, rebuild_search_index } => {
             let db_path = db.unwrap_or_else(|| {
                 path.join(".repo-analyzer").join("index.db")
             });
-            commands::index::run(&path, &db_path)
+            commands::index::run(&path, &db_path, rebuild_search_index)
                 .map(|_| ())
                 .map_err(Into::into)
         }
         Command::Scan { path, min_complexity, fresh } => {
             commands::scan::run(&path, min_complexity, fresh)
+                .map_err(Into::into)
+        }
+        Command::Search { query, path, db, kind, limit } => {
+            commands::search::run(&query, db.as_deref(), &path, kind.as_deref(), limit)
                 .map_err(Into::into)
         }
         Command::Graph { class_name, path, db, depth, format } => {

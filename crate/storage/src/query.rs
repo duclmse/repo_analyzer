@@ -258,6 +258,93 @@ pub fn class_refs_for(
     Ok(out)
 }
 
+// ── Symbol search data ────────────────────────────────────────────────────────
+
+/// All data needed to build a Tantivy symbol document, returned in bulk for
+/// search index population after a DB batch write or rebuild.
+pub struct SymbolSearchRow {
+    pub symbol:    String,
+    pub fqn:       String,
+    pub kind:      String,
+    pub package:   String,
+    pub file_id:   u64,
+    pub entity_id: u64,
+}
+
+/// Query every class and method from the DB and return the data needed to
+/// build Tantivy `SymbolDoc`s. Used by the CLI's search-index population step.
+pub fn query_all_symbols(repo: &Repository) -> Result<Vec<SymbolSearchRow>, StorageError> {
+    let mut rows: Vec<SymbolSearchRow> = Vec::new();
+
+    // Classes
+    let mut stmt = repo.conn.prepare(
+        "SELECT c.class_name, c.kind, c.id, f.id, COALESCE(p.name, '')
+         FROM classes c
+         JOIN files f ON f.id = c.file_id
+         LEFT JOIN packages p ON p.id = c.package_id",
+    )?;
+    let class_rows = stmt.query_map([], |r| {
+        let name:    String = r.get(0)?;
+        let kind:    String = r.get(1)?;
+        let cid:     i64    = r.get(2)?;
+        let fid:     i64    = r.get(3)?;
+        let pkg:     String = r.get(4)?;
+        Ok((name, kind, cid as u64, fid as u64, pkg))
+    })?;
+    for row in class_rows {
+        let (name, kind, cid, fid, pkg) = row?;
+        let fqn = if pkg.is_empty() {
+            name.clone()
+        } else {
+            format!("{pkg}.{name}")
+        };
+        rows.push(SymbolSearchRow {
+            symbol:    name,
+            fqn,
+            kind,
+            package:   pkg,
+            file_id:   fid,
+            entity_id: cid,
+        });
+    }
+    drop(stmt);
+
+    // Methods
+    let mut stmt = repo.conn.prepare(
+        "SELECT m.method_name, m.id, c.class_name, f.id, COALESCE(p.name, '')
+         FROM methods m
+         JOIN classes c ON c.id = m.class_id
+         JOIN files f ON f.id = c.file_id
+         LEFT JOIN packages p ON p.id = c.package_id",
+    )?;
+    let method_rows = stmt.query_map([], |r| {
+        let mname:  String = r.get(0)?;
+        let mid:    i64    = r.get(1)?;
+        let cname:  String = r.get(2)?;
+        let fid:    i64    = r.get(3)?;
+        let pkg:    String = r.get(4)?;
+        Ok((mname, mid as u64, cname, fid as u64, pkg))
+    })?;
+    for row in method_rows {
+        let (mname, mid, cname, fid, pkg) = row?;
+        let fqn = if pkg.is_empty() {
+            format!("{cname}.{mname}")
+        } else {
+            format!("{pkg}.{cname}.{mname}")
+        };
+        rows.push(SymbolSearchRow {
+            symbol:    mname,
+            fqn,
+            kind:      "method".to_owned(),
+            package:   pkg,
+            file_id:   fid,
+            entity_id: mid,
+        });
+    }
+
+    Ok(rows)
+}
+
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
 fn map_class_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ClassRow> {
