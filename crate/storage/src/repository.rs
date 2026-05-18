@@ -3,7 +3,9 @@ use rusqlite::Connection;
 use crate::{schema, StorageError};
 
 pub struct Repository {
-    pub(crate) conn: Connection,
+    /// SQLite connection. Accessible for power users (e.g. test helpers in other crates);
+    /// prefer the typed query API for production use.
+    pub conn: Connection,
 }
 
 pub fn open(path: &Path) -> Result<Repository, StorageError> {

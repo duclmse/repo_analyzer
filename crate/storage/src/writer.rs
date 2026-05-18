@@ -148,9 +148,15 @@ fn apply_batch(
             }
         }
 
-        // Insert import-based file_deps.
+        // Persist raw import strings and build import-based file_deps.
+        let mut imp_stmt = tx.prepare_cached(
+            "INSERT INTO imports (file_id, import_name) VALUES (?1, ?2)",
+        )?;
         for &import_sym in &ir.imports {
             let import_str  = interner.resolve(import_sym).unwrap_or("");
+            if import_str.is_empty() { continue; }
+            imp_stmt.execute(rusqlite::params![res.file_id, import_str])?;
+
             let simple_name = import_str.split('.').next_back().unwrap_or("");
             if simple_name.is_empty() || simple_name == "*" {
                 continue;
@@ -167,6 +173,7 @@ fn apply_batch(
                 )?;
             }
         }
+        drop(imp_stmt);
 
         // Insert method call sites.
         let mut stmt = tx.prepare_cached(

@@ -317,13 +317,13 @@ Add rule files to `tests/fixtures/rules/`:
 
 ## Acceptance Criteria
 
-- [ ] `repo-analyzer check` produces correct diagnostics for all fixture files
-- [ ] SARIF output passes JSON schema validation
-- [ ] Metric rules evaluated from DB only — no file re-parsing
-- [ ] AST pattern rules only re-parse when pattern rules are active
-- [ ] Exit code 1 when error-level violations exist
-- [ ] Rule loading fails fast with clear error on invalid query syntax
-- [ ] `cargo test` passes all new and existing tests
+- [x] `repo-analyzer check` produces correct diagnostics for all fixture files
+- [x] SARIF output passes JSON schema validation
+- [x] Metric rules evaluated from DB only — no file re-parsing
+- [x] AST pattern rules only re-parse when pattern rules are active
+- [x] Exit code 1 when error-level violations exist
+- [x] Rule loading fails fast with clear error on invalid query syntax
+- [x] `cargo test` passes all new and existing tests
 
 ---
 
@@ -346,3 +346,67 @@ dependency.
 **Diagnostics stored in DB**: storing diagnostics enables the LSP phase to push
 them without re-evaluating rules on every file open. Rules run at `check` /
 `index` time; LSP reads from DB.
+
+---
+
+## Implementation Notes
+
+**`imports` table required for forbidden_import (schema V3)**: The Phase 3
+writer stored import strings only as resolved `file_deps` rows (import → class
+lookup). Raw import FQNs like `sun.misc.Unsafe` were discarded after the
+resolution attempt. To support `forbidden_import` rules, all raw import strings
+must be persisted separately. A new `imports` table (V3 migration) stores every
+import from every file; the writer now inserts into both `imports` and
+`file_deps`. Existing v2 DBs are migrated automatically on next `index` run.
+
+**`Repository::conn` made `pub` for cross-crate test access**: The storage crate
+previously used `pub(crate)` for `Repository::conn`. Rules crate integration
+tests need to seed data directly (e.g. inserting imports or methods with known
+metrics). Making `conn` public avoids a second in-memory DB helper crate or
+exposing a broad `execute` escape hatch.
+
+**Tree-sitter types stay in `frontend-java` via `PatternQuery` opaque type**:
+The rules crate never sees `tree_sitter::Query`. Instead,
+`frontend_java::PatternQuery` wraps the compiled query and a pinned capture
+index. `PatternQuery::compile` validates both the query syntax and the capture
+name at load time, satisfying the fail-fast spec requirement.
+`PatternQuery::eval` runs the query against source bytes using the existing
+thread-local parser.
+
+**Empty-block tree-sitter pattern uses literal `{` / `}` anchors**: The spec's
+example pattern `(catch_clause body: (block . "}"))` uses an anchor notation
+that doesn't translate directly to tree-sitter 0.22. The working pattern is
+`(catch_clause (block "{" . "}") @empty.catch)`, where `"{"` and `"}"` match the
+unnamed brace tokens and `.` between them requires adjacency (no intervening
+children). Comments inside a `{ // comment }` are not AST nodes, so both blocks
+in `EmptyCatch.java` match correctly.
+
+**`forbidden_import` pattern uses SQL LIKE after glob conversion**: Rule YAML
+uses `sun.*` (glob syntax). The loader converts `*` → `%` before storing the
+pattern, so the DB query uses standard SQL `LIKE`. The `imports` table stores
+the raw FQN; the LIKE pattern matches sub-namespaces naturally (e.g., `sun.%`
+matches `sun.misc.Unsafe` and `sun.reflect.Method`).
+
+**`layer_violation` joins through `packages` table**: The spec's example SQL
+joins `files.path` against the package pattern with LIKE. File paths use `/`
+separators whereas Java packages use `.`. To avoid mismatch, the implementation
+joins through the `packages` table (package names use `.`) and matches package
+names with `LIKE`. This means the rule only fires for imports that resolved to a
+known class in the repo (unresolved external deps are not in `file_deps`).
+
+**SARIF serialized with hand-rolled serde structs**: No external SARIF crate is
+used. Serializing with `serde_json` + typed Rust structs produces valid 2.1.0
+output. `start_line` and `end_line` are clamped to ≥ 1 in the SARIF output
+(SARIF regions are 1-based; diagnostic rows may store 0 for rules without line
+precision, e.g., semantic rules).
+
+**`check` exits with code 1 via `process::exit`**: The normal `main` error
+handling path returns `()` on success. For the clean-but-nonzero exit case
+(errors found but no program error), `check` returns a `bool` and `main` calls
+`std::process::exit(1)`. This avoids conflating a clean "found violations" exit
+with an infrastructure error exit.
+
+**`serde_yaml` crate note**: `serde_yaml 0.9` is marked deprecated upstream (the
+author has archived it). It still compiles cleanly and is the de facto standard
+for YAML in Rust. If migration to `serde_yml` or another crate is needed, the
+deserialization is isolated in `rules::load_rules` and the change is one-file.

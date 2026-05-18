@@ -1,0 +1,7 @@
+id: method-too-complex
+type: metric
+metric: cyclomatic_complexity
+operator: ">"
+value: 15
+severity: error
+message: "Method '{method}' in class {class} has cyclomatic complexity {value} (threshold: 15)"

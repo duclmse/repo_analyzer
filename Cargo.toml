@@ -6,6 +6,7 @@ members = [
     "crate/frontend-java",
     "crate/storage",
     "crate/search",
+    "crate/rules",
     "crate/cli",
 ]
 resolver = "2"
@@ -16,7 +17,10 @@ ra-ir                = { path = "crate/ir" }
 frontend-common      = { path = "crate/frontend-common" }
 storage              = { path = "crate/storage" }
 search               = { path = "crate/search" }
+rules                = { path = "crate/rules" }
 serde                = { version = "1", features = ["derive"] }
+serde_json           = "1"
+serde_yaml           = "0.9"
 thiserror            = "2"
 smallvec             = { version = "1", features = ["serde"] }
 tree-sitter          = "0.22"

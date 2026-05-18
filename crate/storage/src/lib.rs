@@ -4,9 +4,12 @@ mod schema;
 mod writer;
 
 pub use query::{
-    all_file_paths, class_refs_for, dependents_of, direct_subclasses, high_complexity_methods,
-    implementors, imports_for_file, invalidate_file_with_deps, load_all_fingerprints,
-    lookup_fingerprint, query_all_symbols, ClassRow, MethodRow, SymbolSearchRow,
+    all_file_ids_and_paths, all_file_paths, class_refs_for, clear_all_diagnostics,
+    dependents_of, direct_subclasses, high_complexity_methods, implementors, imports_for_file,
+    invalidate_file_with_deps, load_all_diagnostics, load_all_fingerprints, lookup_fingerprint,
+    query_all_symbols, query_forbidden_imports, query_layer_violations, query_methods_by_metric,
+    store_diagnostics, ClassRow, DiagnosticRow, DiagnosticWithPath, ForbiddenImportRow,
+    LayerViolationRow, MethodMetricRow, MethodRow, SymbolSearchRow,
 };
 pub use repository::{open, Repository};
 pub use writer::{writer_loop, WriterEvent};
@@ -202,8 +205,8 @@ mod tests {
     #[test]
     fn test_open_creates_schema() {
         let repo = in_memory_repo();
-        for table in &["files", "packages", "classes", "methods", "diagnostics",
-                       "class_refs", "method_calls"] {
+        for table in &["files", "packages", "classes", "methods", "imports",
+                       "diagnostics", "class_refs", "method_calls"] {
             let n: i64 = repo.conn
                 .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
                 .expect(table);
@@ -344,11 +347,11 @@ mod tests {
     }
 
     #[test]
-    fn test_schema_migration_v1_to_v2() {
+    fn test_schema_migration_v1_to_v3() {
         let conn = rusqlite::Connection::open_in_memory().expect("db");
         conn.execute_batch("PRAGMA foreign_keys = ON;").expect("fk");
 
-        // Simulate a v1 schema (no class_refs / method_calls).
+        // Simulate a v1 schema (no class_refs / method_calls / imports / diagnostics).
         conn.execute_batch(
             "CREATE TABLE files (
                 id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE,
@@ -373,20 +376,18 @@ mod tests {
         .expect("v1 ddl");
         conn.pragma_update(None, "user_version", 1_u32).expect("set v1");
 
-        schema::apply(&conn).expect("migrate v1→v2");
+        schema::apply(&conn).expect("migrate v1→v3");
 
         let v: u32 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .expect("ver");
         assert_eq!(v, schema::VERSION);
 
-        let cr: i64 = conn
-            .query_row("SELECT count(*) FROM class_refs", [], |r| r.get(0))
-            .expect("class_refs exists");
-        assert_eq!(cr, 0);
-        let mc: i64 = conn
-            .query_row("SELECT count(*) FROM method_calls", [], |r| r.get(0))
-            .expect("method_calls exists");
-        assert_eq!(mc, 0);
+        for table in &["class_refs", "method_calls", "imports", "diagnostics"] {
+            let n: i64 = conn
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap_or_else(|_| panic!("{table} should exist after migration"));
+            assert_eq!(n, 0);
+        }
     }
 }

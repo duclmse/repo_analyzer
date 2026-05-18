@@ -86,6 +86,44 @@ enum Command {
         #[arg(long, default_value = "text")]
         format: String,
     },
+
+    /// Evaluate configured rules and emit diagnostics
+    Check {
+        /// Repository root to check
+        #[arg(default_value = ".")]
+        path: PathBuf,
+
+        /// Path to the index database (default: <repo>/.repo-analyzer/index.db)
+        #[arg(long)]
+        db: Option<PathBuf>,
+
+        /// Directory containing rule YAML files (default: <repo>/.repo-analyzer/rules)
+        #[arg(long)]
+        rules: Option<PathBuf>,
+
+        /// Minimum severity to display: info | warning | error
+        #[arg(long, default_value = "warning")]
+        severity: String,
+    },
+
+    /// Export stored diagnostics (e.g. as SARIF)
+    Export {
+        /// Repository root (used to locate the default index)
+        #[arg(default_value = ".")]
+        path: PathBuf,
+
+        /// Path to the index database (default: <repo>/.repo-analyzer/index.db)
+        #[arg(long, default_value = "")]
+        db: PathBuf,
+
+        /// Output format: sarif
+        #[arg(long, default_value = "sarif")]
+        format: String,
+
+        /// Output file (default: stdout)
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
 }
 
 fn main() {
@@ -116,6 +154,19 @@ fn main() {
         }
         Command::Graph { class_name, path, db, depth, format } => {
             commands::graph::run(&class_name, db.as_deref(), &path, depth, &format)
+                .map_err(Into::into)
+        }
+        Command::Check { path, db, rules, severity } => {
+            let db_path = db.unwrap_or_else(|| path.join(".repo-analyzer").join("index.db"));
+            match commands::check::run(&path, &db_path, rules.as_deref(), &severity) {
+                Ok(clean) => {
+                    if clean { Ok(()) } else { std::process::exit(1); }
+                }
+                Err(e) => Err(e.into()),
+            }
+        }
+        Command::Export { path, db, format, output } => {
+            commands::export::run(&db, &path, &format, output.as_deref())
                 .map_err(Into::into)
         }
     };

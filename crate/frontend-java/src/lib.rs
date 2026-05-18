@@ -17,8 +17,65 @@ pub enum JavaError {
     ParseFailed,
     #[error("query compilation error: {0}")]
     QueryCompile(#[from] tree_sitter::QueryError),
+    #[error("capture '{0}' not found in query")]
+    CaptureNotFound(String),
     #[error("UTF-8 error in source: {0}")]
     Utf8(#[from] std::str::Utf8Error),
+}
+
+// ── Pattern matching ──────────────────────────────────────────────────────────
+
+/// A single match location returned by a pattern query.
+#[derive(Debug, Clone)]
+pub struct PatternMatch {
+    pub start_line: u32,
+    pub end_line:   u32,
+    pub start_byte: u32,
+    pub end_byte:   u32,
+}
+
+/// A compiled tree-sitter query with a pinned capture group.
+/// Opaque to callers outside this crate — tree-sitter types stay here.
+pub struct PatternQuery {
+    query:       Query,
+    capture_idx: u32,
+}
+
+impl PatternQuery {
+    /// Compile `query_str` and resolve `capture_name` to an index.
+    /// Fails fast if the query is syntactically invalid or the capture is missing.
+    pub fn compile(query_str: &str, capture_name: &str) -> Result<Self, JavaError> {
+        let lang  = tree_sitter_java::language();
+        let query = Query::new(&lang, query_str)?;
+        let capture_idx = query
+            .capture_index_for_name(capture_name)
+            .ok_or_else(|| JavaError::CaptureNotFound(capture_name.to_owned()))?;
+        Ok(Self { query, capture_idx })
+    }
+
+    /// Run the compiled query against `source` bytes and return every match for
+    /// the pinned capture group.
+    pub fn eval(&self, source: &[u8]) -> Result<Vec<PatternMatch>, JavaError> {
+        let tree = PARSER.with(|cell| {
+            cell.borrow_mut().parse(source, None).ok_or(JavaError::ParseFailed)
+        })?;
+        let root = tree.root_node();
+        let mut cursor = QueryCursor::new();
+        let mut out = Vec::new();
+        for qm in cursor.matches(&self.query, root, source) {
+            for cap in qm.captures {
+                if cap.index == self.capture_idx {
+                    out.push(PatternMatch {
+                        start_line: cap.node.start_position().row as u32,
+                        end_line:   cap.node.end_position().row as u32,
+                        start_byte: cap.node.start_byte() as u32,
+                        end_byte:   cap.node.end_byte() as u32,
+                    });
+                }
+            }
+        }
+        Ok(out)
+    }
 }
 
 // ── Query set ────────────────────────────────────────────────────────────────

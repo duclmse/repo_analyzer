@@ -1,0 +1,6 @@
+id: forbidden-import
+type: semantic
+kind: forbidden_import
+pattern: "sun.*"
+severity: error
+message: "Do not use internal JDK APIs matching '{pattern}' (found: {import})"

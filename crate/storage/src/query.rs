@@ -345,6 +345,207 @@ pub fn query_all_symbols(repo: &Repository) -> Result<Vec<SymbolSearchRow>, Stor
     Ok(rows)
 }
 
+// ── Rule evaluation query APIs ────────────────────────────────────────────────
+
+/// A method row returned by metric-threshold queries.
+pub struct MethodMetricRow {
+    pub file_id:      i64,
+    pub file_path:    String,
+    pub class_name:   String,
+    pub method_name:  String,
+    pub start_line:   u32,
+    pub end_line:     u32,
+    pub metric_value: i64,
+}
+
+/// Query methods whose value for `db_col` satisfies `op_str threshold`.
+///
+/// `db_col` must be one of: `complexity`, `cognitive_complexity`, `line_count`,
+/// `param_count`, `max_nesting`. `op_str` must be one of `>`, `>=`, `<`, `<=`,
+/// `=`, `!=`. Both are validated by the rules crate before calling here.
+pub fn query_methods_by_metric(
+    repo: &Repository,
+    db_col: &str,
+    op_str: &str,
+    threshold: i64,
+) -> Result<Vec<MethodMetricRow>, StorageError> {
+    let sql = format!(
+        "SELECT f.id, f.path, c.class_name, m.method_name,
+                m.start_line, m.end_line, m.{db_col}
+         FROM methods m
+         JOIN classes c ON c.id = m.class_id
+         JOIN files   f ON f.id = c.file_id
+         WHERE m.{db_col} {op_str} ?1
+         ORDER BY m.{db_col} DESC"
+    );
+    let mut stmt = repo.conn.prepare(&sql)?;
+    let rows = stmt.query_map([threshold], |r| {
+        Ok(MethodMetricRow {
+            file_id:      r.get::<_, i64>(0)?,
+            file_path:    r.get(1)?,
+            class_name:   r.get(2)?,
+            method_name:  r.get(3)?,
+            start_line:   r.get::<_, i64>(4)? as u32,
+            end_line:     r.get::<_, i64>(5)? as u32,
+            metric_value: r.get(6)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for row in rows { out.push(row?); }
+    Ok(out)
+}
+
+/// A raw import string violation returned by forbidden-import queries.
+pub struct ForbiddenImportRow {
+    pub file_id:     i64,
+    pub file_path:   String,
+    pub import_name: String,
+}
+
+/// Query all imports that match the SQL LIKE `pattern` (caller converts glob `*` → `%`).
+pub fn query_forbidden_imports(
+    repo: &Repository,
+    pattern: &str,
+) -> Result<Vec<ForbiddenImportRow>, StorageError> {
+    let mut stmt = repo.conn.prepare(
+        "SELECT i.file_id, f.path, i.import_name
+         FROM imports i
+         JOIN files f ON f.id = i.file_id
+         WHERE i.import_name LIKE ?1",
+    )?;
+    let rows = stmt.query_map([pattern], |r| {
+        Ok(ForbiddenImportRow {
+            file_id:     r.get(0)?,
+            file_path:   r.get(1)?,
+            import_name: r.get(2)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for row in rows { out.push(row?); }
+    Ok(out)
+}
+
+/// A layer-violation row: a file in `from_pkg_pattern` that depends on a file in `to_pkg_pattern`.
+pub struct LayerViolationRow {
+    pub file_id:      i64,
+    pub file_path:    String,
+    pub dep_file_path: String,
+}
+
+/// Query file_deps where the source package matches `from_pat` and the target
+/// package matches `to_pat`. Patterns use SQL LIKE syntax (`%` wildcard).
+pub fn query_layer_violations(
+    repo: &Repository,
+    from_pat: &str,
+    to_pat:   &str,
+) -> Result<Vec<LayerViolationRow>, StorageError> {
+    let mut stmt = repo.conn.prepare(
+        "SELECT DISTINCT f.id, f.path, dep.path
+         FROM file_deps fd
+         JOIN files    f   ON fd.file_id    = f.id
+         JOIN classes  c   ON c.file_id     = f.id
+         JOIN packages p   ON p.id          = c.package_id
+         JOIN files    dep ON fd.depends_on  = dep.id
+         JOIN classes  dc  ON dc.file_id    = dep.id
+         JOIN packages dp  ON dp.id         = dc.package_id
+         WHERE p.name LIKE ?1 AND dp.name LIKE ?2",
+    )?;
+    let rows = stmt.query_map(rusqlite::params![from_pat, to_pat], |r| {
+        Ok(LayerViolationRow {
+            file_id:       r.get(0)?,
+            file_path:     r.get(1)?,
+            dep_file_path: r.get(2)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for row in rows { out.push(row?); }
+    Ok(out)
+}
+
+/// Returns `(db_rowid, absolute_path)` for every file in the DB.
+pub fn all_file_ids_and_paths(repo: &Repository) -> Result<Vec<(i64, String)>, StorageError> {
+    let mut stmt = repo.conn.prepare("SELECT id, path FROM files")?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+    let mut out = Vec::new();
+    for row in rows { out.push(row?); }
+    Ok(out)
+}
+
+// ── Diagnostic persistence ────────────────────────────────────────────────────
+
+/// A diagnostic row ready to be written to the DB.
+pub struct DiagnosticRow {
+    pub file_id:    i64,
+    pub rule_id:    String,
+    pub severity:   String,
+    pub start_line: u32,
+    pub end_line:   u32,
+    pub start_byte: u32,
+    pub end_byte:   u32,
+    pub message:    String,
+}
+
+/// A diagnostic row joined with file path for reading/export.
+pub struct DiagnosticWithPath {
+    pub file_path:  String,
+    pub rule_id:    String,
+    pub severity:   String,
+    pub start_line: u32,
+    pub end_line:   u32,
+    pub start_byte: u32,
+    pub end_byte:   u32,
+    pub message:    String,
+}
+
+/// Delete every diagnostic row (called before a fresh check run).
+pub fn clear_all_diagnostics(repo: &Repository) -> Result<(), StorageError> {
+    repo.conn.execute("DELETE FROM diagnostics", [])?;
+    Ok(())
+}
+
+/// Persist a batch of diagnostics in a single transaction.
+pub fn store_diagnostics(repo: &Repository, rows: &[DiagnosticRow]) -> Result<(), StorageError> {
+    let mut stmt = repo.conn.prepare_cached(
+        "INSERT INTO diagnostics
+         (file_id, rule_id, severity, start_line, end_line, start_byte, end_byte, message)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+    )?;
+    for d in rows {
+        stmt.execute(rusqlite::params![
+            d.file_id, d.rule_id, d.severity,
+            d.start_line, d.end_line, d.start_byte, d.end_byte,
+            d.message,
+        ])?;
+    }
+    Ok(())
+}
+
+/// Load all diagnostics joined with their file path.
+pub fn load_all_diagnostics(repo: &Repository) -> Result<Vec<DiagnosticWithPath>, StorageError> {
+    let mut stmt = repo.conn.prepare(
+        "SELECT f.path, d.rule_id, d.severity,
+                d.start_line, d.end_line, d.start_byte, d.end_byte, d.message
+         FROM diagnostics d
+         JOIN files f ON f.id = d.file_id
+         ORDER BY f.path, d.start_line",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok(DiagnosticWithPath {
+            file_path:  r.get(0)?,
+            rule_id:    r.get(1)?,
+            severity:   r.get(2)?,
+            start_line: r.get::<_, i64>(3)? as u32,
+            end_line:   r.get::<_, i64>(4)? as u32,
+            start_byte: r.get::<_, i64>(5)? as u32,
+            end_byte:   r.get::<_, i64>(6)? as u32,
+            message:    r.get(7)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for row in rows { out.push(row?); }
+    Ok(out)
+}
+
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
 fn map_class_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ClassRow> {

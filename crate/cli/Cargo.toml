@@ -14,12 +14,14 @@ frontend-common      = { workspace = true }
 frontend-java        = { path = "../frontend-java" }
 storage              = { workspace = true }
 search               = { workspace = true }
+rules                = { workspace = true }
 tree-sitter-java     = "0.21"
 rayon                = { workspace = true }
 thiserror            = { workspace = true }
 crossbeam-channel    = { workspace = true }
 blake3               = { workspace = true }
 ignore               = { workspace = true }
+serde_json           = { workspace = true }
 clap                 = { version = "4", features = ["derive"] }
 walkdir              = "2"
 tracing              = { workspace = true }
