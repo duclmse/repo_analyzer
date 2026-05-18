@@ -47,8 +47,8 @@ pub fn run(repo_path: &Path, db_path: &Path) -> Result<IndexStats, IndexError> {
         .build()
         .filter_map(|e| e.ok())
         .filter(|e| {
-            e.file_type().map_or(false, |t| t.is_file())
-                && e.path().extension().map_or(false, |x| x == "java")
+            e.file_type().is_some_and(|t| t.is_file())
+                && e.path().extension().is_some_and(|x| x == "java")
         })
         .map(|e| e.into_path())
         .collect();

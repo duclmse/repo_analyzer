@@ -1,9 +1,10 @@
 use rusqlite::Connection;
 use crate::StorageError;
 
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
-const DDL: &str = "
+/// Full DDL for a fresh database (version 2).
+const DDL_V2: &str = "
 CREATE TABLE IF NOT EXISTS files (
     id       INTEGER PRIMARY KEY,
     path     TEXT    NOT NULL UNIQUE,
@@ -76,18 +77,59 @@ CREATE TABLE IF NOT EXISTS file_deps (
     dep_kind   TEXT    NOT NULL,
     PRIMARY KEY (file_id, depends_on, dep_kind)
 );
+
+CREATE TABLE IF NOT EXISTS class_refs (
+    id          INTEGER PRIMARY KEY,
+    from_class  INTEGER NOT NULL REFERENCES classes(id) ON DELETE CASCADE,
+    target_name TEXT    NOT NULL,
+    ref_kind    TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_class_refs_target ON class_refs(target_name);
+
+CREATE TABLE IF NOT EXISTS method_calls (
+    id             INTEGER PRIMARY KEY,
+    from_method_id INTEGER NOT NULL REFERENCES methods(id) ON DELETE CASCADE,
+    callee_name    TEXT    NOT NULL,
+    start_line     INTEGER NOT NULL,
+    end_line       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_calls_callee ON method_calls(callee_name);
+";
+
+/// Migration DDL applied when upgrading an existing v1 database to v2.
+const MIGRATE_V1_TO_V2: &str = "
+CREATE TABLE IF NOT EXISTS class_refs (
+    id          INTEGER PRIMARY KEY,
+    from_class  INTEGER NOT NULL REFERENCES classes(id) ON DELETE CASCADE,
+    target_name TEXT    NOT NULL,
+    ref_kind    TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_class_refs_target ON class_refs(target_name);
+
+CREATE TABLE IF NOT EXISTS method_calls (
+    id             INTEGER PRIMARY KEY,
+    from_method_id INTEGER NOT NULL REFERENCES methods(id) ON DELETE CASCADE,
+    callee_name    TEXT    NOT NULL,
+    start_line     INTEGER NOT NULL,
+    end_line       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_calls_callee ON method_calls(callee_name);
 ";
 
 pub fn apply(conn: &Connection) -> Result<(), StorageError> {
     let version: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    match version.cmp(&VERSION) {
-        std::cmp::Ordering::Equal => Ok(()),
-        std::cmp::Ordering::Less if version == 0 => {
-            conn.execute_batch(DDL)?;
+    match version {
+        v if v == VERSION => Ok(()),
+        0 => {
+            conn.execute_batch(DDL_V2)?;
             conn.pragma_update(None, "user_version", VERSION)?;
             Ok(())
         }
-        // version > 0 and < VERSION: migration chain goes here in future versions
+        1 => {
+            conn.execute_batch(MIGRATE_V1_TO_V2)?;
+            conn.pragma_update(None, "user_version", VERSION)?;
+            Ok(())
+        }
         _ => Ok(()),
     }
 }

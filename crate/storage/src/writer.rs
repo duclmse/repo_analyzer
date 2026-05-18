@@ -1,6 +1,8 @@
+use std::collections::HashMap;
+
 use crossbeam_channel::Receiver;
 use ra_core::{Interner, PackageId, SymbolId};
-use ra_ir::{ClassKind, FileIR, Visibility};
+use ra_ir::{ClassKind, ClassRefKind, FileIR, MethodIR, Visibility};
 use rusqlite::Connection;
 
 use crate::{Repository, StorageError};
@@ -16,7 +18,7 @@ pub enum WriterEvent {
 }
 
 /// Run the writer thread. Takes ownership of `repo` (and its Connection).
-/// Returns Ok(()) when Shutdown is received, Err on the first DB failure.
+/// Returns Ok(()) when Shutdown is received or channel closes, Err on first DB failure.
 pub fn writer_loop(
     mut repo: Repository,
     rx: Receiver<WriterEvent>,
@@ -53,6 +55,15 @@ pub(crate) fn apply_batch_pub(
     apply_batch(conn, irs, interner)
 }
 
+/// Holds the DB rowid mappings gathered during pass 1, needed in pass 2.
+struct FileInsertResult {
+    file_id:       i64,
+    /// Maps file-local ClassId.0 → DB class rowid.
+    class_id_map:  HashMap<u32, i64>,
+    /// Maps file-local MethodId.0 → DB method rowid.
+    method_id_map: HashMap<u32, i64>,
+}
+
 fn apply_batch(
     conn: &mut Connection,
     irs: &[FileIR],
@@ -60,22 +71,26 @@ fn apply_batch(
 ) -> Result<(), StorageError> {
     let tx = conn.transaction()?;
 
+    // ── Pass 1: insert files / classes / methods ──────────────────────────────
+    let mut results: Vec<FileInsertResult> = Vec::with_capacity(irs.len());
+
     for ir in irs {
         let path = interner.resolve(ir.path).unwrap_or("");
-        let fp = &ir.fingerprint;
+        let fp   = &ir.fingerprint;
 
-        // Delete old row (cascades to classes → methods → diagnostics/refs).
+        // Delete old row (cascades to classes → methods → refs/calls).
         tx.execute("DELETE FROM files WHERE path = ?1", [path])?;
 
-        // Insert fresh file row.
         tx.execute(
             "INSERT INTO files (path, hash, size, modified) VALUES (?1, ?2, ?3, ?4)",
             rusqlite::params![path, &fp.hash as &[u8], fp.size as i64, fp.modified as i64],
         )?;
         let file_id = tx.last_insert_rowid();
 
-        // Resolve and upsert package.
         let package_id = upsert_package(&tx, ir.package, interner)?;
+
+        let mut class_id_map:  HashMap<u32, i64> = HashMap::new();
+        let mut method_id_map: HashMap<u32, i64> = HashMap::new();
 
         for class in &ir.classes {
             let class_name = interner.resolve(class.name).unwrap_or("");
@@ -91,9 +106,83 @@ fn apply_batch(
                     class.span.start_line, class.span.end_line,
                 ],
             )?;
-            let class_id = tx.last_insert_rowid();
+            let db_class_id = tx.last_insert_rowid();
+            class_id_map.insert(class.id.0, db_class_id);
 
-            insert_methods(&tx, class_id, &class.methods, interner)?;
+            insert_methods(&tx, db_class_id, &class.methods, interner, &mut method_id_map)?;
+        }
+
+        results.push(FileInsertResult { file_id, class_id_map, method_id_map });
+    }
+
+    // ── Pass 2: resolve class_refs → class_refs table + file_deps; insert method_calls ──
+    for (ir, res) in irs.iter().zip(results.iter()) {
+        // Insert class-level extends/implements refs.
+        for cref in &ir.class_refs {
+            let db_class_id = match res.class_id_map.get(&cref.from_class.0) {
+                Some(&id) => id,
+                None => continue,
+            };
+            let target = interner.resolve(cref.target_name).unwrap_or("");
+            let kind_str = match cref.kind {
+                ClassRefKind::Extends    => "extends",
+                ClassRefKind::Implements => "implements",
+            };
+
+            tx.execute(
+                "INSERT INTO class_refs (from_class, target_name, ref_kind) VALUES (?1, ?2, ?3)",
+                rusqlite::params![db_class_id, target, kind_str],
+            )?;
+
+            // Resolve target to a file_id and insert file_dep (best-effort).
+            let dep_file: rusqlite::Result<i64> = tx.query_row(
+                "SELECT file_id FROM classes WHERE class_name = ?1 LIMIT 1",
+                [target],
+                |r| r.get(0),
+            );
+            if let Ok(dep_file_id) = dep_file {
+                tx.execute(
+                    "INSERT OR IGNORE INTO file_deps (file_id, depends_on, dep_kind) VALUES (?1,?2,?3)",
+                    rusqlite::params![res.file_id, dep_file_id, kind_str],
+                )?;
+            }
+        }
+
+        // Insert import-based file_deps.
+        for &import_sym in &ir.imports {
+            let import_str  = interner.resolve(import_sym).unwrap_or("");
+            let simple_name = import_str.split('.').next_back().unwrap_or("");
+            if simple_name.is_empty() || simple_name == "*" {
+                continue;
+            }
+            let dep_file: rusqlite::Result<i64> = tx.query_row(
+                "SELECT file_id FROM classes WHERE class_name = ?1 LIMIT 1",
+                [simple_name],
+                |r| r.get(0),
+            );
+            if let Ok(dep_file_id) = dep_file {
+                tx.execute(
+                    "INSERT OR IGNORE INTO file_deps (file_id, depends_on, dep_kind) VALUES (?1,?2,?3)",
+                    rusqlite::params![res.file_id, dep_file_id, "import"],
+                )?;
+            }
+        }
+
+        // Insert method call sites.
+        let mut stmt = tx.prepare_cached(
+            "INSERT INTO method_calls (from_method_id, callee_name, start_line, end_line)
+             VALUES (?1, ?2, ?3, ?4)",
+        )?;
+        for call in &ir.method_calls {
+            let db_method_id = match res.method_id_map.get(&call.from_method.0) {
+                Some(&id) => id,
+                None => continue,
+            };
+            let callee = interner.resolve(call.callee_name).unwrap_or("");
+            stmt.execute(rusqlite::params![
+                db_method_id, callee,
+                call.span.start_line, call.span.end_line,
+            ])?;
         }
     }
 
@@ -107,12 +196,12 @@ fn upsert_package(
     interner: &Interner,
 ) -> Result<Option<i64>, StorageError> {
     let pkg_id = match pkg {
-        None => return Ok(None),
+        None    => return Ok(None),
         Some(p) => p,
     };
     let name = match interner.resolve(SymbolId(pkg_id.0)) {
         Some(s) => s,
-        None => return Ok(None),
+        None    => return Ok(None),
     };
     conn.execute(
         "INSERT OR IGNORE INTO packages (name) VALUES (?1)",
@@ -129,8 +218,9 @@ fn upsert_package(
 fn insert_methods(
     conn: &Connection,
     class_id: i64,
-    methods: &[ra_ir::MethodIR],
+    methods: &[MethodIR],
     interner: &Interner,
+    method_id_map: &mut HashMap<u32, i64>,
 ) -> Result<(), StorageError> {
     let mut stmt = conn.prepare_cached(
         "INSERT INTO methods
@@ -150,6 +240,8 @@ fn insert_methods(
             met.line_count, met.cyclomatic_complexity, met.cognitive_complexity,
             met.max_nesting_depth, met.parameter_count, vis,
         ])?;
+        let db_method_id = conn.last_insert_rowid();
+        method_id_map.insert(m.id.0, db_method_id);
     }
     Ok(())
 }

@@ -16,6 +16,13 @@ pub struct MethodRow {
     pub visibility:  String,
 }
 
+/// Read-only view returned by class hierarchy queries.
+pub struct ClassRow {
+    pub file_path:  String,
+    pub class_name: String,
+    pub kind:       String,
+}
+
 /// Returns the stored fingerprint for a single file path, if any.
 pub fn lookup_fingerprint(
     repo: &Repository,
@@ -53,10 +60,10 @@ pub fn load_all_fingerprints(
         "SELECT path, hash, size, modified FROM files",
     )?;
     let rows = stmt.query_map([], |r| {
-        let path:   String   = r.get(0)?;
-        let bytes:  Vec<u8>  = r.get(1)?;
-        let size:   i64      = r.get(2)?;
-        let mtime:  i64      = r.get(3)?;
+        let path:   String  = r.get(0)?;
+        let bytes:  Vec<u8> = r.get(1)?;
+        let size:   i64     = r.get(2)?;
+        let mtime:  i64     = r.get(3)?;
         Ok((path, bytes, size as u64, mtime as u64))
     })?;
 
@@ -71,7 +78,7 @@ pub fn load_all_fingerprints(
     Ok(map)
 }
 
-/// Returns all methods above `threshold` cyclomatic complexity, ordered
+/// Returns all methods at or above `threshold` cyclomatic complexity, ordered
 /// by complexity descending.
 pub fn high_complexity_methods(
     repo: &Repository,
@@ -113,10 +120,157 @@ pub fn high_complexity_methods(
 pub fn all_file_paths(repo: &Repository) -> Result<Vec<(FileId, String)>, StorageError> {
     let mut stmt = repo.conn.prepare("SELECT id, path FROM files")?;
     let rows = stmt.query_map([], |r| {
-        let id: i64    = r.get(0)?;
+        let id: i64      = r.get(0)?;
         let path: String = r.get(1)?;
         Ok((FileId(id as u32), path))
     })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+// ── Hierarchy APIs ────────────────────────────────────────────────────────────
+
+/// Returns all classes that directly extend `class_name`.
+pub fn direct_subclasses(
+    repo: &Repository,
+    class_name: &str,
+) -> Result<Vec<ClassRow>, StorageError> {
+    let mut stmt = repo.conn.prepare(
+        "SELECT f.path, c.class_name, c.kind
+         FROM class_refs cr
+         JOIN classes c ON c.id = cr.from_class
+         JOIN files   f ON f.id = c.file_id
+         WHERE cr.target_name = ?1 AND cr.ref_kind = 'extends'",
+    )?;
+    let rows = stmt.query_map([class_name], map_class_row)?;
+    collect_class_rows(rows)
+}
+
+/// Returns all classes that directly implement `interface_name`.
+pub fn implementors(
+    repo: &Repository,
+    interface_name: &str,
+) -> Result<Vec<ClassRow>, StorageError> {
+    let mut stmt = repo.conn.prepare(
+        "SELECT f.path, c.class_name, c.kind
+         FROM class_refs cr
+         JOIN classes c ON c.id = cr.from_class
+         JOIN files   f ON f.id = c.file_id
+         WHERE cr.target_name = ?1 AND cr.ref_kind = 'implements'",
+    )?;
+    let rows = stmt.query_map([interface_name], map_class_row)?;
+    collect_class_rows(rows)
+}
+
+/// Returns the target names that `file_id` imports (resolved to file paths
+/// of matching classes). Unresolvable imports are excluded.
+pub fn imports_for_file(
+    repo: &Repository,
+    file_id: FileId,
+) -> Result<Vec<String>, StorageError> {
+    let mut stmt = repo.conn.prepare(
+        "SELECT f.path
+         FROM file_deps fd
+         JOIN files f ON f.id = fd.depends_on
+         WHERE fd.file_id = ?1 AND fd.dep_kind = 'import'",
+    )?;
+    let rows = stmt.query_map([file_id.0 as i64], |r| r.get::<_, String>(0))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+/// Returns all file IDs that directly depend on (import / extend / implement)
+/// the given `file_id`.
+pub fn dependents_of(
+    repo: &Repository,
+    file_id: FileId,
+) -> Result<Vec<FileId>, StorageError> {
+    let mut stmt = repo.conn.prepare(
+        "SELECT DISTINCT file_id FROM file_deps WHERE depends_on = ?1",
+    )?;
+    let rows = stmt.query_map([file_id.0 as i64], |r| {
+        Ok(FileId(r.get::<_, i64>(0)? as u32))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+/// Delete a file and return the paths of files that depended on it, so the
+/// caller can schedule them for re-evaluation.
+pub fn invalidate_file_with_deps(
+    repo: &mut Repository,
+    path: &str,
+) -> Result<Vec<String>, StorageError> {
+    let file_id: rusqlite::Result<i64> = repo.conn.query_row(
+        "SELECT id FROM files WHERE path = ?1",
+        [path],
+        |r| r.get(0),
+    );
+    let file_id = match file_id {
+        Ok(id) => id,
+        Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(vec![]),
+        Err(e) => return Err(StorageError::Db(e)),
+    };
+
+    // Collect dependent file paths before deleting.
+    let mut stmt = repo.conn.prepare(
+        "SELECT f.path FROM file_deps fd JOIN files f ON f.id = fd.file_id WHERE fd.depends_on = ?1",
+    )?;
+    let rows = stmt.query_map([file_id], |r| r.get::<_, String>(0))?;
+    let mut dependents = Vec::new();
+    for row in rows {
+        dependents.push(row?);
+    }
+    drop(stmt);
+
+    repo.conn.execute("DELETE FROM files WHERE id = ?1", [file_id])?;
+    Ok(dependents)
+}
+
+/// Returns extends/implements refs for a class queried by name.
+/// Each entry is `(target_name, ref_kind)`.
+pub fn class_refs_for(
+    repo: &Repository,
+    class_name: &str,
+) -> Result<Vec<(String, String)>, StorageError> {
+    let mut stmt = repo.conn.prepare(
+        "SELECT cr.target_name, cr.ref_kind
+         FROM class_refs cr
+         JOIN classes c ON c.id = cr.from_class
+         WHERE c.class_name = ?1",
+    )?;
+    let rows = stmt.query_map([class_name], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+// ── Helpers ───────────────────────────────────────────────────────────────────
+
+fn map_class_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ClassRow> {
+    Ok(ClassRow {
+        file_path:  r.get(0)?,
+        class_name: r.get(1)?,
+        kind:       r.get(2)?,
+    })
+}
+
+fn collect_class_rows(
+    rows: rusqlite::MappedRows<'_, impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<ClassRow>>,
+) -> Result<Vec<ClassRow>, StorageError> {
     let mut out = Vec::new();
     for row in rows {
         out.push(row?);

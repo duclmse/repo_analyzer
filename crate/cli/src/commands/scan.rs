@@ -69,7 +69,7 @@ fn run_fresh(root: &Path, min_complexity: u32) -> Result<(), ScanError> {
         .follow_links(false)
         .into_iter()
         .filter_map(|e| e.ok())
-        .filter(|e| e.path().extension().map_or(false, |x| x == "java"))
+        .filter(|e| e.path().extension().is_some_and(|x| x == "java"))
         .map(|e| e.into_path())
         .collect();
 

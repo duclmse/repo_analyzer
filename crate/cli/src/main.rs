@@ -38,6 +38,28 @@ enum Command {
         #[arg(long)]
         fresh: bool,
     },
+
+    /// Show inheritance and call-graph relationships for a class
+    Graph {
+        /// Class name to query
+        class_name: String,
+
+        /// Repository root (used to locate the default index)
+        #[arg(default_value = ".")]
+        path: PathBuf,
+
+        /// Path to the index database (default: <repo>/.repo-analyzer/index.db)
+        #[arg(long)]
+        db: Option<PathBuf>,
+
+        /// Maximum depth of the graph (reserved for future use)
+        #[arg(long, default_value_t = 1)]
+        depth: u32,
+
+        /// Output format: text (default) or dot
+        #[arg(long, default_value = "text")]
+        format: String,
+    },
 }
 
 fn main() {
@@ -60,6 +82,10 @@ fn main() {
         }
         Command::Scan { path, min_complexity, fresh } => {
             commands::scan::run(&path, min_complexity, fresh)
+                .map_err(Into::into)
+        }
+        Command::Graph { class_name, path, db, depth, format } => {
+            commands::graph::run(&class_name, db.as_deref(), &path, depth, &format)
                 .map_err(Into::into)
         }
     };

@@ -23,14 +23,9 @@ pub struct SymbolId(pub u32);
 
 // ── String interner ──────────────────────────────────────────────────────────
 
+#[derive(Default)]
 pub struct Interner {
     inner: DefaultStringInterner,
-}
-
-impl Default for Interner {
-    fn default() -> Self {
-        Self { inner: DefaultStringInterner::default() }
-    }
 }
 
 impl Interner {

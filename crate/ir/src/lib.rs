@@ -68,6 +68,36 @@ pub enum Severity {
     Hint,
 }
 
+// ── Phase 3: cross-reference types ───────────────────────────────────────────
+
+/// Whether a class reference is an `extends` or `implements` relationship.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ClassRefKind {
+    Extends,
+    Implements,
+}
+
+/// A name-based reference from one class to another (extends / implements).
+/// `target_name` is the simple identifier as written in source — not resolved
+/// to a fully-qualified name.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClassRef {
+    pub from_class:  ClassId,
+    pub target_name: SymbolId,
+    pub kind:        ClassRefKind,
+}
+
+/// A method invocation site captured during extraction.
+/// `from_method` is the `MethodId` of the enclosing method (file-globally
+/// unique within the extracted `FileIR`).
+/// `callee_name` is the method name only — receiver type is not resolved.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MethodCallSite {
+    pub from_method: MethodId,
+    pub callee_name: SymbolId,
+    pub span:        TextRange,
+}
+
 // ── IR structs ───────────────────────────────────────────────────────────────
 
 /// Extracted representation of a single Java method or constructor.
@@ -102,12 +132,16 @@ pub struct ClassIR {
 /// All extracted data for a single Java source file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileIR {
-    pub id:          FileId,
-    pub path:        SymbolId,
-    pub package:     Option<PackageId>,
-    pub imports:     SmallVec<[SymbolId; 8]>,
-    pub classes:     Vec<ClassIR>,
-    pub fingerprint: FileFingerprint,
+    pub id:           FileId,
+    pub path:         SymbolId,
+    pub package:      Option<PackageId>,
+    pub imports:      SmallVec<[SymbolId; 8]>,
+    pub classes:      Vec<ClassIR>,
+    pub fingerprint:  FileFingerprint,
+    /// Extends / implements relationships extracted from this file.
+    pub class_refs:   Vec<ClassRef>,
+    /// Method invocation sites extracted from this file.
+    pub method_calls: Vec<MethodCallSite>,
 }
 
 /// An emitted analysis finding. Used by the rule engine (Phase 5).

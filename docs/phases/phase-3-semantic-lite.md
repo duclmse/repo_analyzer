@@ -236,12 +236,12 @@ Add to `tests/fixtures/java/`:
 
 ## Acceptance Criteria
 
-- [ ] `Dog extends Animal` creates a `file_deps` row linking the two files
-- [ ] Invalidating `Animal.java` returns `["Dog.java", "Bird.java"]` as
+- [x] `Dog extends Animal` creates a `file_deps` row linking the two files
+- [x] Invalidating `Animal.java` returns `["Dog.java", "Bird.java"]` as
       dependents
-- [ ] `cli graph Animal` displays inheritance tree correctly
-- [ ] External unresolved names (e.g. `java.lang.Object`) do not cause errors
-- [ ] `cargo test` passes all new and existing tests
+- [x] `cli graph Animal` displays inheritance tree correctly
+- [x] External unresolved names (e.g. `java.lang.Object`) do not cause errors
+- [x] `cargo test` passes all new and existing tests
 
 ---
 
@@ -265,3 +265,59 @@ producers.
 **Skip unresolvable names silently**: many names will be external library
 classes. Failing on unresolved names would make the tool unusable on any real
 project.
+
+---
+
+## Implementation Notes
+
+> Recorded during Phase 3 implementation.
+
+### `class_refs` table added to schema — spec only mentioned `file_deps`
+
+The spec describes `file_deps` for file-level dependency tracking and asks for
+`direct_subclasses` / `implementors` APIs. `file_deps` stores only
+`(file_id, depends_on, dep_kind)` — no class name — so it cannot answer
+class-level hierarchy queries. Solution: added a `class_refs` table
+`(from_class, target_name, ref_kind)` referencing the `classes` table. The
+hierarchy APIs join `class_refs` directly. `file_deps` is still populated
+(from class_refs and imports) for incremental invalidation. Both tables
+cascade-delete when a file row is deleted.
+
+### Schema bumped to VERSION 2; v1→v2 migration creates two tables
+
+`schema.rs` was at VERSION 1. VERSION 2 adds `class_refs` and `method_calls`
+tables. A single migration path (v1 → v2) runs `CREATE TABLE IF NOT EXISTS`
+for both new tables and their indexes, then updates `user_version`. Fresh
+databases go directly to v2.
+
+### Two-pass batch insert: collect id maps in pass 1, resolve deps in pass 2
+
+`apply_batch` needed to insert `class_refs` rows (which reference DB class
+rowids) and resolve those refs to `file_deps` entries (which require looking
+up the target class's `file_id`). Solution: pass 1 inserts all files/classes/
+methods and collects `HashMap<ClassId.0 → db_class_id>` and
+`HashMap<MethodId.0 → db_method_id>` per IR. Pass 2 iterates over those maps
+to insert `class_refs`, resolve `file_deps`, and insert `method_calls`. All
+within a single transaction, so pass-2 lookups see the freshly inserted rows.
+
+### `prepare_cached` in pass-2 method_calls loop
+
+The `method_calls` insert statement is retrieved from the statement cache on
+each outer loop iteration (one per FileIR). This is efficient: `prepare_cached`
+returns an existing compiled statement on subsequent calls rather than
+recompiling, and the `CachedStatement` is returned to the cache on drop.
+
+### `invalidate_file_with_deps` must drop the prepared statement before `execute`
+
+`invalidate_file_with_deps` queries dependent paths via a prepared `stmt`, then
+deletes the file. The borrow on `repo.conn` held by `stmt` must be released
+before the `execute` call. Solved with `drop(stmt)` between query and delete.
+
+### `collect_class_rows` helper requires materialisation before `stmt` drops
+
+`direct_subclasses` and `implementors` pass `MappedRows<'_>` to a shared
+helper `collect_class_rows`. The `MappedRows` borrows the statement, and the
+statement must outlive the rows iteration. Binding `rows` before passing to the
+helper — rather than using the return value directly as a tail expression —
+ensures `stmt` stays alive while the helper collects results. (The compiler
+cannot see through the function boundary in the tail-expression position.)

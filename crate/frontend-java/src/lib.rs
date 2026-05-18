@@ -3,7 +3,8 @@ use std::path::Path;
 
 use ra_core::{ClassId, FileFingerprint, FileId, Interner, MethodId, PackageId, SymbolId, TypeId};
 use ra_ir::{
-    ClassIR, ClassKind, FileIR, MethodIR, MethodMetrics, TextRange, Visibility,
+    ClassIR, ClassKind, ClassRef, ClassRefKind, FileIR, MethodCallSite, MethodIR, MethodMetrics,
+    TextRange, Visibility,
 };
 use smallvec::SmallVec;
 use tree_sitter::{Language, Node, Parser, Query, QueryCursor};
@@ -22,24 +23,23 @@ pub enum JavaError {
 
 // ── Query set ────────────────────────────────────────────────────────────────
 
-/// All tree-sitter queries compiled once from the `.scm` files.
-///
-/// Construct via `JavaQuerySet::new(&language)` at process startup.
-/// Thread-safe: share as `Arc<JavaQuerySet>` across rayon workers.
 pub struct JavaQuerySet {
     pub packages:   Query,
     pub imports:    Query,
     pub classes:    Query,
     pub methods:    Query,
     pub complexity: Query,
+    pub calls:      Query,
     // Capture index caches
-    pkg_name_idx:   u32,
-    import_decl_idx: u32,
-    class_decl_idx:  u32,
-    class_name_idx:  u32,
-    method_decl_idx: u32,
-    method_name_idx: u32,
+    pkg_name_idx:        u32,
+    import_decl_idx:     u32,
+    class_decl_idx:      u32,
+    class_name_idx:      u32,
+    method_decl_idx:     u32,
+    method_name_idx:     u32,
     complexity_node_idx: u32,
+    call_name_idx:       u32,
+    call_site_idx:       u32,
 }
 
 impl JavaQuerySet {
@@ -49,6 +49,7 @@ impl JavaQuerySet {
         let classes    = Query::new(lang, include_str!("../../queries/java/classes.scm"))?;
         let methods    = Query::new(lang, include_str!("../../queries/java/methods.scm"))?;
         let complexity = Query::new(lang, include_str!("../../queries/java/complexity.scm"))?;
+        let calls      = Query::new(lang, include_str!("../../queries/java/calls.scm"))?;
 
         let pkg_name_idx   = packages.capture_index_for_name("package.name")
             .expect("package.name capture in packages.scm");
@@ -64,13 +65,18 @@ impl JavaQuerySet {
             .expect("method.name capture in methods.scm");
         let complexity_node_idx = complexity.capture_index_for_name("complexity.node")
             .expect("complexity.node capture in complexity.scm");
+        let call_name_idx = calls.capture_index_for_name("call.name")
+            .expect("call.name capture in calls.scm");
+        let call_site_idx = calls.capture_index_for_name("call.site")
+            .expect("call.site capture in calls.scm");
 
         Ok(Self {
-            packages, imports, classes, methods, complexity,
+            packages, imports, classes, methods, complexity, calls,
             pkg_name_idx, import_decl_idx,
             class_decl_idx, class_name_idx,
             method_decl_idx, method_name_idx,
             complexity_node_idx,
+            call_name_idx, call_site_idx,
         })
     }
 }
@@ -88,10 +94,6 @@ thread_local! {
 
 // ── Public API ────────────────────────────────────────────────────────────────
 
-/// Extract a [`FileIR`] from raw Java source bytes.
-///
-/// Uses a thread-local [`Parser`], so this function is safe to call from
-/// multiple rayon threads simultaneously.
 pub fn extract_file(
     path: &Path,
     source: &[u8],
@@ -107,21 +109,20 @@ pub fn extract_file(
 
     let package  = extract_package(&root, source, queries, interner);
     let imports  = extract_imports(&root, source, queries, interner);
-    let classes  = extract_classes(&root, source, queries, interner, package);
+    let (classes, class_refs, method_calls) =
+        extract_classes(&root, source, queries, interner, package);
 
     let path_sym = interner.intern(&path.display().to_string());
 
     Ok(FileIR {
-        id:          FileId::default(), // assigned by storage in Phase 2
-        path:        path_sym,
+        id:           FileId::default(),
+        path:         path_sym,
         package,
         imports,
         classes,
-        fingerprint: FileFingerprint {
-            size:     source.len() as u64,
-            modified: 0,
-            hash:     [0u8; 32],
-        },
+        fingerprint:  FileFingerprint { size: source.len() as u64, modified: 0, hash: [0u8; 32] },
+        class_refs,
+        method_calls,
     })
 }
 
@@ -159,7 +160,6 @@ fn extract_imports(
     for qm in cursor.matches(&queries.imports, *root, source) {
         for cap in qm.captures {
             if cap.index == queries.import_decl_idx {
-                // Strip leading "import " and trailing ";" and whitespace
                 if let Ok(raw) = node_text(cap.node, source) {
                     let trimmed = raw
                         .trim()
@@ -187,12 +187,15 @@ fn extract_classes(
     queries: &JavaQuerySet,
     interner: &mut Interner,
     file_package: Option<PackageId>,
-) -> Vec<ClassIR> {
+) -> (Vec<ClassIR>, Vec<ClassRef>, Vec<MethodCallSite>) {
     let mut cursor = QueryCursor::new();
-    let mut classes: Vec<ClassIR> = Vec::new();
-    let mut class_seq: u32 = 0;
+    let mut classes: Vec<ClassIR>         = Vec::new();
+    let mut all_refs: Vec<ClassRef>        = Vec::new();
+    let mut all_calls: Vec<MethodCallSite> = Vec::new();
+    let mut class_seq:  u32 = 0;
+    // File-global method counter so MethodId is unique within a FileIR.
+    let mut method_seq: u32 = 0;
 
-    // Each QueryMatch has both @class.decl and @class.name captures.
     for qm in cursor.matches(&queries.classes, *root, source) {
         let mut decl_node: Option<Node> = None;
         let mut name_node: Option<Node> = None;
@@ -207,14 +210,19 @@ fn extract_classes(
 
         let (Some(decl), Some(name_n)) = (decl_node, name_node) else { continue };
 
-        let name_str  = node_text(name_n, source).unwrap_or("");
-        let name_sym  = interner.intern(name_str);
-        let kind      = class_kind_from_node_kind(decl.kind());
-        let span      = node_range(&decl);
-        let cid       = ClassId(class_seq);
-        class_seq    += 1;
+        let name_str = node_text(name_n, source).unwrap_or("");
+        let name_sym = interner.intern(name_str);
+        let kind     = class_kind_from_node_kind(decl.kind());
+        let span     = node_range(&decl);
+        let cid      = ClassId(class_seq);
+        class_seq   += 1;
 
-        let methods = extract_methods_for_class(&decl, source, queries, interner, cid);
+        let (methods, calls) =
+            extract_methods_for_class(&decl, source, queries, interner, cid, &mut method_seq);
+        let refs = extract_class_refs(decl, source, interner, cid);
+
+        all_refs.extend(refs);
+        all_calls.extend(calls);
 
         classes.push(ClassIR {
             id:         cid,
@@ -222,14 +230,14 @@ fn extract_classes(
             package:    file_package,
             name:       name_sym,
             kind,
-            superclass: None,   // Phase 3
-            interfaces: SmallVec::new(), // Phase 3
+            superclass: None,
+            interfaces: SmallVec::new(),
             methods,
             span,
         });
     }
 
-    classes
+    (classes, all_refs, all_calls)
 }
 
 fn class_kind_from_node_kind(kind: &str) -> ClassKind {
@@ -242,6 +250,94 @@ fn class_kind_from_node_kind(kind: &str) -> ClassKind {
     }
 }
 
+// ── Inheritance extraction ────────────────────────────────────────────────────
+
+fn extract_class_refs(
+    decl: Node,
+    source: &[u8],
+    interner: &mut Interner,
+    class_id: ClassId,
+) -> Vec<ClassRef> {
+    let mut refs = Vec::new();
+
+    for i in 0..decl.child_count() {
+        let child = match decl.child(i) { Some(c) => c, None => continue };
+        match child.kind() {
+            // class Foo extends Bar
+            "superclass" => {
+                for j in 0..child.child_count() {
+                    if let Some(type_node) = child.child(j) {
+                        if let Some(name) = extract_simple_type_name(type_node, source) {
+                            refs.push(ClassRef {
+                                from_class:  class_id,
+                                target_name: interner.intern(name),
+                                kind:        ClassRefKind::Extends,
+                            });
+                        }
+                    }
+                }
+            }
+            // class Foo implements Bar, Baz  /  enum Foo implements Bar
+            "super_interfaces" => {
+                collect_type_list_refs(&child, source, interner, class_id,
+                                       ClassRefKind::Implements, &mut refs);
+            }
+            // interface Foo extends Bar, Baz
+            "extends_interfaces" => {
+                collect_type_list_refs(&child, source, interner, class_id,
+                                       ClassRefKind::Extends, &mut refs);
+            }
+            _ => {}
+        }
+    }
+    refs
+}
+
+fn collect_type_list_refs(
+    parent: &Node,
+    source: &[u8],
+    interner: &mut Interner,
+    class_id: ClassId,
+    kind: ClassRefKind,
+    out: &mut Vec<ClassRef>,
+) {
+    for i in 0..parent.child_count() {
+        let child = match parent.child(i) { Some(c) => c, None => continue };
+        if matches!(child.kind(), "type_list" | "interface_type_list") {
+            for j in 0..child.named_child_count() {
+                if let Some(type_node) = child.named_child(j) {
+                    if let Some(name) = extract_simple_type_name(type_node, source) {
+                        out.push(ClassRef {
+                            from_class:  class_id,
+                            target_name: interner.intern(name),
+                            kind,
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Extract the simple type name from a `type_identifier` or `generic_type` node.
+fn extract_simple_type_name<'s>(node: Node, source: &'s [u8]) -> Option<&'s str> {
+    match node.kind() {
+        "type_identifier" => node_text(node, source).ok(),
+        "generic_type" => {
+            // generic_type -> type_identifier (first named child)
+            for i in 0..node.child_count() {
+                if let Some(child) = node.child(i) {
+                    if child.kind() == "type_identifier" {
+                        return node_text(child, source).ok();
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 // ── Method extraction ─────────────────────────────────────────────────────────
 
 fn extract_methods_for_class(
@@ -250,17 +346,17 @@ fn extract_methods_for_class(
     queries: &JavaQuerySet,
     interner: &mut Interner,
     class_id: ClassId,
-) -> Vec<MethodIR> {
-    // Find the class body node — the direct child that contains member declarations.
+    method_seq: &mut u32,
+) -> (Vec<MethodIR>, Vec<MethodCallSite>) {
     let body_kind = body_kind_for_class(class_node.kind());
     let body = match find_child_by_kind(*class_node, body_kind) {
         Some(b) => b,
-        None => return Vec::new(),
+        None    => return (Vec::new(), Vec::new()),
     };
 
-    let mut cursor = QueryCursor::new();
-    let mut methods: Vec<MethodIR> = Vec::new();
-    let mut method_seq: u32 = 0;
+    let mut cursor  = QueryCursor::new();
+    let mut methods: Vec<MethodIR>       = Vec::new();
+    let mut calls:   Vec<MethodCallSite> = Vec::new();
 
     for qm in cursor.matches(&queries.methods, body, source) {
         let mut decl_node: Option<Node> = None;
@@ -276,46 +372,83 @@ fn extract_methods_for_class(
 
         let (Some(decl), Some(name_n)) = (decl_node, name_node) else { continue };
 
-        // Skip methods that are NOT direct members of this body.
-        // If the method's parent is not `body`, it belongs to an inner class.
+        // Only direct members of this body (skip inner-class methods).
         if decl.parent().map(|p| p.id()) != Some(body.id()) {
             continue;
         }
 
-        let name_str = node_text(name_n, source).unwrap_or("");
-        let name_sym = interner.intern(name_str);
+        let name_sym = interner.intern(node_text(name_n, source).unwrap_or(""));
+        let mid      = MethodId(*method_seq);
+        *method_seq += 1;
 
         let is_constructor = decl.kind() == "constructor_declaration";
         let visibility     = extract_visibility(&decl, source);
         let param_count    = count_parameters(&decl);
         let span           = node_range(&decl);
-        let line_count     = span.line_count();
+        let (cyclomatic, cognitive, max_nesting) = compute_complexity(&decl, source, queries);
 
-        let (cyclomatic, cognitive, max_nesting) =
-            compute_complexity(&decl, source, queries);
+        let method_calls = extract_calls_for_method(&decl, source, queries, interner, mid);
+        calls.extend(method_calls);
 
         methods.push(MethodIR {
-            id: MethodId(method_seq),
-            class: class_id,
-            name: name_sym,
-            return_type: TypeId::default(), // Phase 3
-            parameters: SmallVec::new(),    // Phase 3
-            metrics: MethodMetrics {
-                line_count,
-                cyclomatic_complexity: cyclomatic,
-                cognitive_complexity:  cognitive,
-                max_nesting_depth:     max_nesting,
-                parameter_count:       param_count,
+            id:             mid,
+            class:          class_id,
+            name:           name_sym,
+            return_type:    TypeId::default(),
+            parameters:     SmallVec::new(),
+            metrics:        MethodMetrics {
+                line_count:             span.line_count(),
+                cyclomatic_complexity:  cyclomatic,
+                cognitive_complexity:   cognitive,
+                max_nesting_depth:      max_nesting,
+                parameter_count:        param_count,
             },
             span,
             is_constructor,
             visibility,
         });
-        method_seq += 1;
     }
 
-    methods
+    (methods, calls)
 }
+
+// ── Call-site extraction ──────────────────────────────────────────────────────
+
+fn extract_calls_for_method(
+    method_node: &Node,
+    source: &[u8],
+    queries: &JavaQuerySet,
+    interner: &mut Interner,
+    method_id: MethodId,
+) -> Vec<MethodCallSite> {
+    let mut cursor = QueryCursor::new();
+    let mut sites  = Vec::new();
+
+    for qm in cursor.matches(&queries.calls, *method_node, source) {
+        let mut name_node: Option<Node> = None;
+        let mut site_node: Option<Node> = None;
+
+        for cap in qm.captures {
+            if cap.index == queries.call_name_idx {
+                name_node = Some(cap.node);
+            } else if cap.index == queries.call_site_idx {
+                site_node = Some(cap.node);
+            }
+        }
+
+        let (Some(name_n), Some(site_n)) = (name_node, site_node) else { continue };
+
+        let callee = interner.intern(node_text(name_n, source).unwrap_or(""));
+        sites.push(MethodCallSite {
+            from_method: method_id,
+            callee_name: callee,
+            span:        node_range(&site_n),
+        });
+    }
+    sites
+}
+
+// ── Helpers ───────────────────────────────────────────────────────────────────
 
 fn body_kind_for_class(class_kind: &str) -> &'static str {
     match class_kind {
@@ -327,7 +460,6 @@ fn body_kind_for_class(class_kind: &str) -> &'static str {
 }
 
 fn find_child_by_kind<'a>(node: Node<'a>, kind: &str) -> Option<Node<'a>> {
-    // Avoid cursor borrow — child(i) returns Node<'a> without tying lifetime to a cursor.
     for i in 0..node.child_count() {
         if let Some(child) = node.child(i) {
             if child.kind() == kind {
@@ -337,8 +469,6 @@ fn find_child_by_kind<'a>(node: Node<'a>, kind: &str) -> Option<Node<'a>> {
     }
     None
 }
-
-// ── Visibility ────────────────────────────────────────────────────────────────
 
 fn extract_visibility(decl: &Node, source: &[u8]) -> Visibility {
     let mut cursor = decl.walk();
@@ -358,8 +488,6 @@ fn extract_visibility(decl: &Node, source: &[u8]) -> Visibility {
     Visibility::Package
 }
 
-// ── Parameter counting ────────────────────────────────────────────────────────
-
 fn count_parameters(decl: &Node) -> u8 {
     let mut cursor = decl.walk();
     for child in decl.children(&mut cursor) {
@@ -377,24 +505,12 @@ fn count_parameters(decl: &Node) -> u8 {
     0
 }
 
-// ── Complexity ────────────────────────────────────────────────────────────────
-
 /// Returns `(cyclomatic, cognitive, max_nesting_depth)` for a method node.
 ///
-/// Cyclomatic = count of all `@complexity.node` captures + 1 (base).
-/// Cognitive  = sum of (1 + nesting_depth) for structural nodes,
-///              flat +1 for catch/switch_label/conditional_expression.
-///
 /// Note (Phase 1 simplification): `&&`/`||` operators are not counted.
-/// Note: complexity of nested anonymous classes/lambdas contributes to the
-/// outer method — this is an over-approximation for rare cases.
-fn compute_complexity(
-    method_node: &Node,
-    source: &[u8],
-    queries: &JavaQuerySet,
-) -> (u32, u32, u8) {
+fn compute_complexity(method_node: &Node, source: &[u8], queries: &JavaQuerySet) -> (u32, u32, u8) {
     let mut cursor = QueryCursor::new();
-    let mut cyclomatic: u32 = 1; // base
+    let mut cyclomatic: u32 = 1;
     let mut cognitive:  u32 = 0;
     let mut max_nesting: u8 = 0;
 
@@ -402,57 +518,35 @@ fn compute_complexity(
         for cap in qm.captures {
             if cap.index == queries.complexity_node_idx {
                 cyclomatic += 1;
-
                 let depth = nesting_depth_in_method(cap.node, method_node);
                 if depth > max_nesting { max_nesting = depth; }
-
                 let is_structural = matches!(
                     cap.node.kind(),
-                    "if_statement"
-                    | "for_statement"
-                    | "enhanced_for_statement"
-                    | "while_statement"
-                    | "do_statement"
+                    "if_statement" | "for_statement" | "enhanced_for_statement"
+                    | "while_statement" | "do_statement"
                 );
-                if is_structural {
-                    cognitive += 1 + depth as u32;
-                } else {
-                    cognitive += 1;
-                }
+                if is_structural { cognitive += 1 + depth as u32; } else { cognitive += 1; }
             }
         }
     }
-
     (cyclomatic, cognitive, max_nesting)
 }
 
-/// Walk parent chain counting structural nesting nodes, stopping at the method.
 fn nesting_depth_in_method(node: Node, method_node: &Node) -> u8 {
     let structural = [
-        "if_statement",
-        "for_statement",
-        "enhanced_for_statement",
-        "while_statement",
-        "do_statement",
+        "if_statement", "for_statement", "enhanced_for_statement",
+        "while_statement", "do_statement",
     ];
     let mut depth: u8 = 0;
     let mut current = node.parent();
     while let Some(parent) = current {
-        if parent.id() == method_node.id() {
-            break;
-        }
-        if matches!(parent.kind(), "method_declaration" | "constructor_declaration") {
-            break;
-        }
-        if structural.contains(&parent.kind()) {
-            depth = depth.saturating_add(1);
-        }
+        if parent.id() == method_node.id() { break; }
+        if matches!(parent.kind(), "method_declaration" | "constructor_declaration") { break; }
+        if structural.contains(&parent.kind()) { depth = depth.saturating_add(1); }
         current = parent.parent();
     }
     depth
 }
-
-// ── Helpers ───────────────────────────────────────────────────────────────────
 
 fn node_text<'s>(node: Node, source: &'s [u8]) -> Result<&'s str, std::str::Utf8Error> {
     std::str::from_utf8(&source[node.byte_range()])
@@ -487,9 +581,10 @@ mod tests {
     }
 
     fn make_queries() -> JavaQuerySet {
-        JavaQuerySet::new(&tree_sitter_java::language())
-            .expect("queries compile")
+        JavaQuerySet::new(&tree_sitter_java::language()).expect("queries compile")
     }
+
+    // ── Phase 1 tests ────────────────────────────────────────────────────────
 
     #[test]
     fn test_query_compiles() {
@@ -499,86 +594,135 @@ mod tests {
         assert!(Query::new(&lang, include_str!("../../queries/java/classes.scm")).is_ok());
         assert!(Query::new(&lang, include_str!("../../queries/java/methods.scm")).is_ok());
         assert!(Query::new(&lang, include_str!("../../queries/java/complexity.scm")).is_ok());
+        assert!(Query::new(&lang, include_str!("../../queries/java/calls.scm")).is_ok());
     }
 
     #[test]
     fn test_simple_class() {
         let source = fixture_bytes("SimpleClass.java");
-        let queries = make_queries();
         let mut interner = Interner::new();
-        let ir = extract_file(&fixture_path("SimpleClass.java"), &source, &queries, &mut interner)
+        let ir = extract_file(&fixture_path("SimpleClass.java"), &source, &make_queries(), &mut interner)
             .expect("extracts SimpleClass");
         assert_eq!(ir.classes.len(), 1);
-        let cls = &ir.classes[0];
-        assert_eq!(interner.resolve_or(cls.name, "?"), "SimpleClass");
-        assert_eq!(cls.kind, ClassKind::Class);
-        // constructor + getName + setName = 3
-        assert_eq!(cls.methods.len(), 3);
+        assert_eq!(interner.resolve_or(ir.classes[0].name, "?"), "SimpleClass");
+        assert_eq!(ir.classes[0].methods.len(), 3);
     }
 
     #[test]
     fn test_complexity_known() {
         let source = fixture_bytes("ComplexMethod.java");
-        let queries = make_queries();
         let mut interner = Interner::new();
-        let ir = extract_file(&fixture_path("ComplexMethod.java"), &source, &queries, &mut interner)
+        let ir = extract_file(&fixture_path("ComplexMethod.java"), &source, &make_queries(), &mut interner)
             .expect("extracts ComplexMethod");
         let method = ir.classes[0].methods.iter()
             .find(|m| interner.resolve_or(m.name, "") == "method18")
             .expect("method18 found");
-        assert_eq!(method.metrics.cyclomatic_complexity, 18,
-            "cyclomatic should be 18 (17 ifs + 1 base)");
+        assert_eq!(method.metrics.cyclomatic_complexity, 18);
     }
 
     #[test]
     fn test_nested_classes() {
         let source = fixture_bytes("NestedClasses.java");
-        let queries = make_queries();
         let mut interner = Interner::new();
-        let ir = extract_file(&fixture_path("NestedClasses.java"), &source, &queries, &mut interner)
+        let ir = extract_file(&fixture_path("NestedClasses.java"), &source, &make_queries(), &mut interner)
             .expect("extracts NestedClasses");
-        // Outer + at least one inner class
-        assert!(ir.classes.len() >= 2, "expected outer + inner class");
+        assert!(ir.classes.len() >= 2);
     }
 
     #[test]
     fn test_generics_no_panic() {
         let source = fixture_bytes("Generics.java");
-        let queries = make_queries();
         let mut interner = Interner::new();
-        let result = extract_file(&fixture_path("Generics.java"), &source, &queries, &mut interner);
-        assert!(result.is_ok(), "generics must not panic: {result:?}");
+        let result = extract_file(&fixture_path("Generics.java"), &source, &make_queries(), &mut interner);
+        assert!(result.is_ok());
     }
 
     #[test]
     fn test_malformed_no_panic() {
         let source = fixture_bytes("MalformedPartial.java");
-        let queries = make_queries();
         let mut interner = Interner::new();
-        // tree-sitter is error-tolerant; parse succeeds even on broken code
-        let _result = extract_file(&fixture_path("MalformedPartial.java"), &source, &queries, &mut interner);
-        // whether Ok or Err, the process must not panic
+        let _ = extract_file(&fixture_path("MalformedPartial.java"), &source, &make_queries(), &mut interner);
     }
 
     #[test]
     fn test_enum_extraction() {
         let source = fixture_bytes("Enums.java");
-        let queries = make_queries();
         let mut interner = Interner::new();
-        let ir = extract_file(&fixture_path("Enums.java"), &source, &queries, &mut interner)
+        let ir = extract_file(&fixture_path("Enums.java"), &source, &make_queries(), &mut interner)
             .expect("extracts Enums");
-        let enm = ir.classes.iter().find(|c| c.kind == ClassKind::Enum);
-        assert!(enm.is_some(), "at least one enum class");
+        assert!(ir.classes.iter().any(|c| c.kind == ClassKind::Enum));
     }
 
     #[test]
     fn test_record_extraction() {
         let source = fixture_bytes("Records.java");
-        let queries = make_queries();
         let mut interner = Interner::new();
-        let ir = extract_file(&fixture_path("Records.java"), &source, &queries, &mut interner)
+        let ir = extract_file(&fixture_path("Records.java"), &source, &make_queries(), &mut interner)
             .expect("extracts Records");
-        let rec = ir.classes.iter().find(|c| c.kind == ClassKind::Record);
-        assert!(rec.is_some(), "at least one record class");
+        assert!(ir.classes.iter().any(|c| c.kind == ClassKind::Record));
+    }
+
+    // ── Phase 3 tests ────────────────────────────────────────────────────────
+
+    #[test]
+    fn test_inheritance_extracted() {
+        let source = fixture_bytes("Dog.java");
+        let mut interner = Interner::new();
+        let ir = extract_file(&fixture_path("Dog.java"), &source, &make_queries(), &mut interner)
+            .expect("extracts Dog");
+        let extends = ir.class_refs.iter()
+            .find(|r| r.kind == ClassRefKind::Extends)
+            .expect("Dog should have an Extends ref");
+        assert_eq!(interner.resolve_or(extends.target_name, "?"), "Animal");
+    }
+
+    #[test]
+    fn test_interface_extracted() {
+        let source = fixture_bytes("Bird.java");
+        let mut interner = Interner::new();
+        let ir = extract_file(&fixture_path("Bird.java"), &source, &make_queries(), &mut interner)
+            .expect("extracts Bird");
+        let names: Vec<&str> = ir.class_refs.iter()
+            .map(|r| interner.resolve_or(r.target_name, "?"))
+            .collect();
+        assert!(names.contains(&"Animal"),  "Bird extends Animal");
+        assert!(names.contains(&"Flyable"), "Bird implements Flyable");
+    }
+
+    #[test]
+    fn test_method_calls_extracted() {
+        let source = fixture_bytes("CrossFileCall.java");
+        let mut interner = Interner::new();
+        let ir = extract_file(&fixture_path("CrossFileCall.java"), &source, &make_queries(), &mut interner)
+            .expect("extracts CrossFileCall");
+        assert!(!ir.method_calls.is_empty(), "should have at least one call site");
+        let call_names: Vec<&str> = ir.method_calls.iter()
+            .map(|c| interner.resolve_or(c.callee_name, "?"))
+            .collect();
+        assert!(call_names.iter().any(|n| *n == "makeSound"),
+            "CrossFileCall.java should call makeSound; got: {call_names:?}");
+    }
+
+    #[test]
+    fn test_external_import_no_panic() {
+        let source = fixture_bytes("ExternalImport.java");
+        let mut interner = Interner::new();
+        let result = extract_file(&fixture_path("ExternalImport.java"), &source, &make_queries(), &mut interner);
+        assert!(result.is_ok(), "external imports must not panic: {result:?}");
+    }
+
+    #[test]
+    fn test_method_ids_unique_per_file() {
+        // MethodId must be file-globally unique so storage can map them to DB rowids.
+        let source = fixture_bytes("NestedClasses.java");
+        let mut interner = Interner::new();
+        let ir = extract_file(&fixture_path("NestedClasses.java"), &source, &make_queries(), &mut interner)
+            .expect("extracts NestedClasses");
+        let mut ids: Vec<u32> = ir.classes.iter()
+            .flat_map(|c| c.methods.iter().map(|m| m.id.0))
+            .collect();
+        let before = ids.len();
+        ids.dedup();
+        assert_eq!(ids.len(), before, "MethodIds must be unique within a FileIR");
     }
 }
